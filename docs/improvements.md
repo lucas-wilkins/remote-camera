@@ -143,7 +143,8 @@ A reused request keeps the cookie it was created with, so the frame's `image_id`
 ```cpp
 struct PendingFrame {
     libcamera::Request* request;                     // owned by the pool
-    uint64_t image_id;
+    uint64_t image_id;                               // the client's value, never checked
+    uint64_t frame_seq;                              // the server's own number for the frame
     enum State { Capturing, Ready, InFlight } state; // at most one InFlight, always the front
 };
 std::deque<PendingFrame> pending_;                   // guarded by requestMutex
@@ -216,7 +217,7 @@ struct ControlHeader {
 
 `ControlServer` reads into an accumulating buffer and handles every complete frame it contains, keeping any partial frame for the next `read`. One `read` is no longer assumed to be one message. Payload size is then checked per type (STATUS = 0, CAPTURE = 8, SET_EXPOSURE = 8, SET_GAIN = 4). A wrong size gets an error reply. An unknown type can be skipped using `length`, so a newer client can talk to an older server. A `length` above a fixed limit (say 4 KiB) is a protocol error and ends the connection.
 
-The cookie is the frame's identity from end to end, so **cookies must be unique** among frames still outstanding. A `CAPTURE` that reuses the cookie of one still in `pending_` is refused. A control client can simply use a counter seeded from the clock, or a random 64-bit value.
+The server has **no opinion on the cookie** (`image_id`): it is the clients' own label, copied unchanged into the messages and data header for that frame, and never checked or refused, repeats and 0 included. The server identifies frames by its own `frame_seq`, which is what the data client deduplicates on and what the control client matches events by. See [protocol.md](protocol.md) for the exact v1 format, which supersedes the sketches in this section.
 
 **Message frames** (server → control client):
 
@@ -310,15 +311,15 @@ These are built into the new client API described in [client_plan.md](client_pla
 - **Acknowledge once the frame is safe, and promptly.** "Safe" means the full `bytesused` has been received into memory the client owns, for example handed to its own queue. Acknowledging any earlier risks losing the frame. Acknowledging any later (after writing to disk, or after analysis) holds a camera buffer for longer, and stops the next frame being sent. Slow work belongs after the acknowledgement.
 - **Send exactly one acknowledgement per frame received, duplicates included**, and never any others. The server reads an acknowledgement as "the frame you just sent". A duplicate needs acknowledging because the first acknowledgement may have been lost when the connection dropped.
 - **Discard partial frames** when the socket fails. The frame will arrive again, from its start, after reconnecting.
-- **Deduplicate by `image_id`**: if a frame has already been received, acknowledge it again and drop the new copy. A set of recent IDs is enough.
+- **Deduplicate by `frame_seq`**, never by `image_id` (which may repeat): if a frame has already been received, acknowledge it again and drop the new copy. A set of recent sequence numbers is enough.
 - **Keep frames it didn't expect**, such as ones captured before the client restarted. Store them under their `image_id`. The header holds everything needed to interpret them.
 - **Reconnect on its own** with backoff (0.5 s, 1 s, 2 s … up to 10 s), whatever the control client is doing.
 
 **Control client** (control and message sockets):
 - **Reconnect its two sockets together**, since replies to its commands arrive on the message socket. Use the same `client_id` on both. Use backoff, as above.
-- **Use unique cookies** (§3.4).
-- **Track captures by cookie** using the `INFO` messages (captured / delivered / failed). Show what's still outstanding, so nothing silently stays pending forever.
-- **Match replies to commands** by `request_id`, and resend a command whose reply didn't arrive before a disconnect. `SET_*` and `STATUS` are safe to repeat. `CAPTURE` is safe too, because a repeated cookie still outstanding is refused rather than captured twice.
+- **Choose cookies for its own bookkeeping.** The server doesn't care whether they repeat.
+- **Track captures by `frame_seq`** (given in the `CAPTURE` reply) using the `INFO` messages (captured / delivered / failed). Show what's still outstanding, so nothing silently stays pending forever.
+- **Match replies to commands** by `request_id`, and resend a command whose reply didn't arrive before a disconnect. `SET_*` and `STATUS` are safe to repeat. `CAPTURE` is not: if its reply was lost, resending it may capture a second frame. That frame is still delivered, not lost, so the client reports the uncertainty rather than resending automatically.
 
 **Both:**
 - **Receive timeouts** (`sock.settimeout`) plus keepalive on all sockets. `TCP_NODELAY` on the data and control sockets.
@@ -359,7 +360,7 @@ The API's fake server and a small Python test script can run these by hand or in
 | Run for a long time with many captures | The number of requests and framebuffers never changes; memory use is flat |
 | Camera cancels a request | Data client gets a header with a non-OK status and acks it; control client gets a "failed" INFO; the buffer is freed |
 | Send two control frames in one `send()`, or one split byte by byte | Both are handled correctly |
-| Send a `CAPTURE` again after a reconnect, with the same cookie | Refused if still outstanding; never captured twice |
+| Send a `CAPTURE` again after a reconnect, with the same cookie | Accepted as a new capture with a new `frame_seq`; both frames are delivered |
 | Client with the wrong `version` | Handshake rejected with a clear error, and the server is unaffected |
 | Capture 1000 times with reconnects at random points on random sockets | All 1000 received exactly once; `STATUS` shows 0 outstanding at the end; the server is still running |
 | Start the server with no camera attached, then attach one | Server starts, accepts connections, refuses `CAPTURE` with a reason, then picks up the camera without being restarted |
@@ -375,7 +376,7 @@ This isn't part of the plan above, but the plan leaves room for it. When it's wa
 
 - The control and message ports accept several clients instead of "newest wins". Each client gets its own read buffer on the control side, and its own backlog on the message side.
 - Replies go to the message client with the same `client_id` as the control client that sent the command. Messages not about one command, such as frame progress, settings changes made by another controller, or errors, go to all of them, so every controller sees the camera's state.
-- Captures from any controller go into the same `pending_` list and the same single data client (principle 6). Cookies have to be unique across controllers, so random 64-bit cookies are the safer choice from the start.
+- Captures from any controller go into the same `pending_` list and the same single data client (principle 6). The server never needs cookies to be unique; controllers that share a data client may want their own convention for telling their frames apart.
 - `SET_EXPOSURE` / `SET_GAIN` from one controller change the settings for all. That needs no locking beyond what exists, but the broadcast "settings changed" message matters so that controllers don't each assume their own value.
 
 Because v1 already carries `client_id` in `Hello` and `MessageHeader`, this needs no change to the wire format.

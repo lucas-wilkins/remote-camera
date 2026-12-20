@@ -16,7 +16,9 @@ This is the byte-exact specification of the protocol between the remote-camera s
 - **Packing:** every struct is packed, with no padding. C++ uses `#pragma pack(push, 1)`; Python uses `struct` format strings that start with `<`, which also means no padding.
 - **Text** is UTF-8, with no terminating NUL and no trailing newline.
 - **One client per port.** A new client that completes a valid handshake replaces the existing one on that port (§3.3).
-- **Reserved zero values:** `request_id` 0 and `image_id` 0 mean "none". Clients never use 0 for either.
+- **`request_id` 0 means "none"**, so clients never use it for a command.
+- **`image_id` belongs to the clients.** The control client chooses it in `CAPTURE`, and the server copies it unchanged into the messages and the data header for that frame. The server never checks, compares or refuses it: any value, 0 and repeats included. It exists only so the control and data clients, which may be separate programs, can do their own bookkeeping.
+- **`frame_seq` belongs to the server.** It is the server's own number for each accepted capture, and is what identifies a frame on the wire: the data client uses it to recognise a resent frame, and the control client to match events to its captures (§5.1, §6). It starts at a random 64-bit value when the server starts and goes up by 1 for each accepted `CAPTURE`, wrapping at 2^64, so it doesn't repeat across server restarts in practice.
 
 ## 2. Constants
 
@@ -53,9 +55,9 @@ This is the byte-exact specification of the protocol between the remote-camera s
 | `ERROR` | 1 | a command failed, or an error happened on the server or camera |
 | `INFO` | 2 | progress or state change; nothing went wrong |
 
-| `MessageEvent` | Value | `image_id` set | Status | Meaning |
+| `MessageEvent` | Value | `image_id`, `frame_seq` set | Status | Meaning |
 |---|---|---|---|---|
-| `NONE` | 0 | maybe | any | plain text: a command reply, or a message with no machine-readable meaning |
+| `NONE` | 0 | only in an `OK` reply to `CAPTURE` | any | plain text: a command reply, or a message with no machine-readable meaning |
 | `FRAME_CAPTURED` | 1 | yes | `INFO` | the camera has produced the frame; it is waiting to be sent |
 | `FRAME_DELIVERED` | 2 | yes | `INFO` | the data client has acknowledged the frame; its buffer is free |
 | `FRAME_FAILED` | 3 | yes | `ERROR` | the camera cancelled or failed the frame; it will be sent to the data client with a non-OK status and no body |
@@ -162,7 +164,7 @@ The client should give each command a different `request_id`, for example a coun
 | Type | Python | Field | Rules |
 |---|---|---|---|
 | `STATUS` | — | — | `length` must be 0 |
-| `CAPTURE` | `"<Q"` | `image_id` | non-zero; must not match a frame the server still holds |
+| `CAPTURE` | `"<Q"` | `image_id` | any value; the server never checks it (§1) |
 | `SET_EXPOSURE` | `"<q"` | `exposure_us`, microseconds | 1 to 2,147,483,647 |
 | `SET_GAIN` | `"<f"` | analogue gain | finite and > 0 |
 
@@ -180,6 +182,7 @@ The client should give each command a different `request_id`, for example a coun
 - `client_id` = the `client_id` from the control socket's `Hello`;
 - `request_id` = the command's `request_id`;
 - `image_id` = the payload's `image_id` for `CAPTURE`, otherwise 0;
+- `frame_seq` = the frame's newly assigned `frame_seq` for an `OK` reply to `CAPTURE`, otherwise 0;
 - `status` = `OK` or `ERROR`;
 - `event` = `NONE`.
 
@@ -188,11 +191,11 @@ If no message client is connected, the reply goes into the backlog (§5.3).
 | Command | `OK` reply | `ERROR` reply when |
 |---|---|---|
 | `STATUS` | the status text (§4.5) | never, unless the server has an internal error |
-| `CAPTURE` | the frame is queued on the camera. If no data client is connected the text says the frame will be held | no camera; all buffers in use; `image_id` 0 or already held; draining for shutdown; the camera refused the request |
+| `CAPTURE` | the frame is queued on the camera. If no data client is connected the text says the frame will be held | no camera; all buffers in use; draining for shutdown; the camera refused the request |
 | `SET_EXPOSURE` | the new value, applied to later captures | out of range |
 | `SET_GAIN` | the new value, applied to later captures | not finite, or ≤ 0 |
 
-**Ordering guarantee:** the `OK` reply to a `CAPTURE` is always sent before any `FRAME_*` event about that `image_id`.
+**Ordering guarantee:** the `OK` reply to a `CAPTURE` is always sent before any `FRAME_*` event about that frame. The reply gives the control client the `frame_seq` that later events carry.
 
 ### 4.5 `STATUS` text
 
@@ -217,18 +220,19 @@ data_client: connected
 
 ## 5. Message port
 
-### 5.1 `MessageHeader`: 26 bytes, followed by `length` bytes of UTF-8 text
+### 5.1 `MessageHeader`: 34 bytes, followed by `length` bytes of UTF-8 text
 
 | Offset | Size | Type | Field | Value |
 |---|---|---|---|---|
 | 0 | 8 | `uint64` | `client_id` | control client this replies to; 0 if unprompted |
 | 8 | 4 | `uint32` | `request_id` | the command's `request_id`; 0 if unprompted |
-| 12 | 8 | `uint64` | `image_id` | the frame this is about; 0 if none |
-| 20 | 1 | `uint8` | `status` | `MessageStatus` |
-| 21 | 1 | `uint8` | `event` | `MessageEvent` |
-| 22 | 4 | `uint32` | `length` | text bytes that follow, at most `MAX_MESSAGE_TEXT` |
+| 12 | 8 | `uint64` | `image_id` | the client's ID for the frame this is about, if any (below); otherwise 0 |
+| 20 | 8 | `uint64` | `frame_seq` | the server's number for the frame this is about, if any (below); otherwise 0 |
+| 28 | 1 | `uint8` | `status` | `MessageStatus` |
+| 29 | 1 | `uint8` | `event` | `MessageEvent` |
+| 30 | 4 | `uint32` | `length` | text bytes that follow, at most `MAX_MESSAGE_TEXT` |
 
-Python: `"<QIQBBI"`. C++: `static_assert(sizeof(MessageHeader) == 26)`.
+Python: `"<QIQQBBI"`. C++: `static_assert(sizeof(MessageHeader) == 34)`.
 
 ```cpp
 #pragma pack(push, 1)
@@ -236,6 +240,7 @@ struct MessageHeader {
     uint64_t client_id;
     uint32_t request_id;
     uint64_t image_id;
+    uint64_t frame_seq;
     uint8_t  status;
     uint8_t  event;
     uint32_t length;
@@ -243,18 +248,20 @@ struct MessageHeader {
 #pragma pack(pop)
 ```
 
+**When `image_id` and `frame_seq` are meaningful.** A message is about a frame only if its `event` is `FRAME_CAPTURED`, `FRAME_DELIVERED` or `FRAME_FAILED`, or it is the `OK` reply to a `CAPTURE` (the client knows which command each `request_id` was). In those messages both fields are set, and either may be 0. In every other message the server sets both to 0 and clients ignore them. Since `image_id` may repeat, a control client that needs to tell captures apart matches events by `frame_seq`.
+
 ### 5.2 Kinds of message
 
 | Kind | `request_id` | `event` | Example |
 |---|---|---|---|
 | Command reply | non-zero | `NONE` | `OK` "Exposure set to 10000 us" |
-| Frame progress | 0 | `FRAME_CAPTURED` / `FRAME_DELIVERED` / `FRAME_FAILED` | `INFO` delivered, with `image_id` |
+| Frame progress | 0 | `FRAME_CAPTURED` / `FRAME_DELIVERED` / `FRAME_FAILED` | `INFO` delivered, with `image_id` and `frame_seq` |
 | Camera state | 0 | `CAMERA_AVAILABLE` / `CAMERA_UNAVAILABLE` | `ERROR` "Camera not found, retrying" |
 | Other unprompted | 0 | `NONE` | `ERROR` "requestCompleted: unexpected request", `INFO` "Draining 3 frames before exit" |
 
 Messages are **pushed** as soon as the server has them. Camera errors are never held back until a `STATUS`.
 
-**Per frame**, a control client sees, in order: the `OK` reply to `CAPTURE`; then `FRAME_CAPTURED` followed by `FRAME_DELIVERED`, or `FRAME_FAILED` (which may also be followed by `FRAME_DELIVERED` once the data client has acknowledged the failed frame's header). A `CAPTURE` with an `ERROR` reply gets no events.
+**Per frame**, a control client sees, in order: the `OK` reply to `CAPTURE`; then `FRAME_CAPTURED` followed by `FRAME_DELIVERED`, or `FRAME_FAILED` (which may also be followed by `FRAME_DELIVERED` once the data client has acknowledged the failed frame's header). A `CAPTURE` with an `ERROR` reply gets no events and no `frame_seq`.
 
 A `CAMERA_UNAVAILABLE` that repeats unchanged on every retry is sent once, not on every retry. A new reason, or `CAMERA_AVAILABLE`, is sent when it happens.
 
@@ -268,32 +275,34 @@ The client sends nothing after `Hello`. Any byte it sends is a protocol error an
 
 ## 6. Data port
 
-### 6.1 `ImageDataHeader`: 71 bytes, followed by `bytesused` bytes of image data
+### 6.1 `ImageDataHeader`: 79 bytes, followed by `bytesused` bytes of image data
 
 | Offset | Size | Type | Field | Value |
 |---|---|---|---|---|
 | 0 | 4 | `uint32` | `magic` | `IMAGE_MAGIC` |
-| 4 | 8 | `uint64` | `image_id` | the cookie from `CAPTURE` |
-| 12 | 1 | `uint8` | `status` | `FrameStatus` |
-| 13 | 2 | `uint16` | `attempt` | 0 the first time this frame is sent, +1 for each resend |
-| 15 | 8 | `uint64` | `timestamp` | wall-clock time of the frame, ns since the Unix epoch (libcamera `FrameWallClock`); 0 if unknown |
-| 23 | 4 | `uint32` | `bytesused` | body bytes that follow; 0 if `status` is not `OK` |
-| 27 | 8 | `int64` | `frame_duration` | µs (libcamera `FrameDuration`); 0 if unknown |
-| 35 | 8 | `int64` | `exposure` | µs actually used (libcamera `ExposureTime` metadata); 0 if unknown |
-| 43 | 4 | `float32` | `analogue_gain` | gain actually used (libcamera `AnalogueGain` metadata); 0 if unknown |
-| 47 | 4 | `uint32` | `width` | pixels |
-| 51 | 4 | `uint32` | `height` | rows |
-| 55 | 4 | `uint32` | `stride` | bytes per row in the body, including padding |
-| 59 | 4 | `uint32` | `pixel_format` | DRM fourcc, from libcamera `PixelFormat::fourcc()` |
-| 63 | 8 | `uint64` | `format_modifier` | DRM modifier, from libcamera `PixelFormat::modifier()` |
+| 4 | 8 | `uint64` | `image_id` | copied unchanged from the `CAPTURE` |
+| 12 | 8 | `uint64` | `frame_seq` | the server's number for this frame (§1) |
+| 20 | 1 | `uint8` | `status` | `FrameStatus` |
+| 21 | 2 | `uint16` | `attempt` | 0 the first time this frame is sent, +1 for each resend |
+| 23 | 8 | `uint64` | `timestamp` | wall-clock time of the frame, ns since the Unix epoch (libcamera `FrameWallClock`); 0 if unknown |
+| 31 | 4 | `uint32` | `bytesused` | body bytes that follow; 0 if `status` is not `OK` |
+| 35 | 8 | `int64` | `frame_duration` | µs (libcamera `FrameDuration`); 0 if unknown |
+| 43 | 8 | `int64` | `exposure` | µs actually used (libcamera `ExposureTime` metadata); 0 if unknown |
+| 51 | 4 | `float32` | `analogue_gain` | gain actually used (libcamera `AnalogueGain` metadata); 0 if unknown |
+| 55 | 4 | `uint32` | `width` | pixels |
+| 59 | 4 | `uint32` | `height` | rows |
+| 63 | 4 | `uint32` | `stride` | bytes per row in the body, including padding |
+| 67 | 4 | `uint32` | `pixel_format` | DRM fourcc, from libcamera `PixelFormat::fourcc()` |
+| 71 | 8 | `uint64` | `format_modifier` | DRM modifier, from libcamera `PixelFormat::modifier()` |
 
-Python: `"<IQBHQIqqfIIIIQ"`. C++: `static_assert(sizeof(ImageDataHeader) == 71)`.
+Python: `"<IQQBHQIqqfIIIIQ"`. C++: `static_assert(sizeof(ImageDataHeader) == 79)`.
 
 ```cpp
 #pragma pack(push, 1)
 struct ImageDataHeader {
     uint32_t magic;
     uint64_t image_id;
+    uint64_t frame_seq;
     uint8_t  status;
     uint16_t attempt;
     uint64_t timestamp;
@@ -340,18 +349,18 @@ One data connection at a time, after a successful handshake.
 | `IDLE` | any bytes arrive from the client | protocol error | connection ends |
 | any | the connection ends for any reason (§3.4) | a frame in `SENDING` or `AWAIT_ACK` goes back to waiting, unchanged, at the front of the queue | — |
 
-- Frames are sent in capture order, one at a time. A frame is resent after a new data client connects, from its header, with `attempt` one higher and the same `image_id`.
+- Frames are sent in capture order, one at a time. A frame is resent after a new data client connects, from its header, with `attempt` one higher and the same `frame_seq` and `image_id`.
 - There is no acknowledgement timeout. A connected client that is slow to acknowledge holds the frame, and that is how a client pushes back. TCP keepalive and the 5 s send timeout catch dead links.
 - A failed frame (`status` not `OK`) is sent as a header with no body and acknowledged like any other frame.
 
 ### 6.4 Data client rules
 
-1. Read the 71-byte header and check `magic`. If it's wrong, the stream is out of sync: close and reconnect.
+1. Read the 79-byte header and check `magic`. If it's wrong, the stream is out of sync: close and reconnect.
 2. If `bytesused > MAX_FRAME_BYTES`, it's a protocol error: close and reconnect.
 3. Read exactly `bytesused` bytes of body. If the connection fails before then, discard the partial frame; it will be sent again from its start.
 4. Once the whole frame is in memory the client owns, send **exactly one** `DataAck`. Do this for every frame received, including duplicates and failed frames, and send no other acknowledgements.
-5. If `image_id` has already been received, this is a resend whose earlier acknowledgement was lost: acknowledge it and discard the copy.
-6. Keep frames you didn't ask for, such as ones captured before the client restarted.
+5. If `frame_seq` has already been received, this is a resend whose earlier acknowledgement was lost: acknowledge it and discard the copy.
+6. Keep frames you didn't ask for, such as ones captured before the client restarted. Don't use `image_id` to detect duplicates: it may legitimately repeat.
 7. Turn on `TCP_NODELAY`, so acknowledgements go out at once.
 
 ## 7. Socket options
@@ -367,7 +376,7 @@ One data connection at a time, after a successful handshake.
 
 Every vector is in hex, byte order as sent. Both the server tests and the API tests encode these values and compare against the bytes, and decode the bytes and compare against the values.
 
-Shared values: `client_id = 0x0123456789ABCDEF`, `image_id = 0x1122334455667788`.
+Shared values: `client_id = 0x0123456789ABCDEF`, `image_id = 0x1122334455667788`, `frame_seq = 0xA1A2A3A4A5A6A7A8`.
 
 **`Hello`, data role** (`magic`, `version` 1, `role` 2, `client_id`):
 ```
@@ -399,26 +408,28 @@ Shared values: `client_id = 0x0123456789ABCDEF`, `image_id = 0x1122334455667788`
 03 09 00 00 00 04 00 00 00 00 00 00 40
 ```
 
-**`MessageHeader` + text, a command reply** (`client_id`, `request_id` 7, `image_id`, `OK`, `NONE`, text `"Capture requested"`, 17 bytes):
+**`MessageHeader` + text, a command reply** (`client_id`, `request_id` 7, `image_id`, `frame_seq`, `OK`, `NONE`, text `"Capture requested"`, 17 bytes):
 ```
 ef cd ab 89 67 45 23 01 07 00 00 00 88 77 66 55
-44 33 22 11 00 00 11 00 00 00 43 61 70 74 75 72
-65 20 72 65 71 75 65 73 74 65 64
+44 33 22 11 a8 a7 a6 a5 a4 a3 a2 a1 00 00 11 00
+00 00 43 61 70 74 75 72 65 20 72 65 71 75 65 73
+74 65 64
 ```
 
-**`MessageHeader`, an unprompted event** (`client_id` 0, `request_id` 0, `image_id`, `INFO`, `FRAME_DELIVERED`, no text):
+**`MessageHeader`, an unprompted event** (`client_id` 0, `request_id` 0, `image_id`, `frame_seq`, `INFO`, `FRAME_DELIVERED`, no text):
 ```
 00 00 00 00 00 00 00 00 00 00 00 00 88 77 66 55
-44 33 22 11 02 02 00 00 00 00
+44 33 22 11 a8 a7 a6 a5 a4 a3 a2 a1 02 02 00 00
+00 00
 ```
 
-**`ImageDataHeader`** (`image_id`, `OK`, `attempt` 1, `timestamp` 1734700000123456789, `bytesused` 18580480, `frame_duration` 33333, `exposure` 10000, `analogue_gain` 2.0, `width` 4056, `height` 3040, `stride` 6112, `pixel_format` `0x32314752`, `format_modifier` `0x0A00000000000001`):
+**`ImageDataHeader`** (`image_id`, `frame_seq`, `OK`, `attempt` 1, `timestamp` 1734700000123456789, `bytesused` 18580480, `frame_duration` 33333, `exposure` 10000, `analogue_gain` 2.0, `width` 4056, `height` 3040, `stride` 6112, `pixel_format` `0x32314752`, `format_modifier` `0x0A00000000000001`):
 ```
-52 49 4d 47 88 77 66 55 44 33 22 11 00 01 00 15
-8d 3a 93 75 e4 12 18 00 84 1b 01 35 82 00 00 00
-00 00 00 10 27 00 00 00 00 00 00 00 00 00 40 d8
-0f 00 00 e0 0b 00 00 e0 17 00 00 52 47 31 32 01
-00 00 00 00 00 00 0a
+52 49 4d 47 88 77 66 55 44 33 22 11 a8 a7 a6 a5
+a4 a3 a2 a1 00 01 00 15 8d 3a 93 75 e4 12 18 00
+84 1b 01 35 82 00 00 00 00 00 00 10 27 00 00 00
+00 00 00 00 00 00 40 d8 0f 00 00 e0 0b 00 00 e0
+17 00 00 52 47 31 32 01 00 00 00 00 00 00 0a
 ```
 
 **`DataAck`**:
@@ -439,41 +450,43 @@ ctrl client  → message: Hello(role=1, id=C)
 message:     → ctrl client:  Hello(role=1, id=C)
 
 ctrl client  → control: CAPTURE(request_id=1, image_id=X)
-message:     → ctrl client:  OK   req=1 image=X  "Capture requested"
-message:     → ctrl client:  INFO image=X FRAME_CAPTURED
-data:        → data client:  ImageDataHeader(X, attempt=0) + body
+message:     → ctrl client:  OK   req=1 image=X seq=N  "Capture requested"
+message:     → ctrl client:  INFO image=X seq=N FRAME_CAPTURED
+data:        → data client:  ImageDataHeader(X, seq=N, attempt=0) + body
 data client  → data:    DataAck
-message:     → ctrl client:  INFO image=X FRAME_DELIVERED
+message:     → ctrl client:  INFO image=X seq=N FRAME_DELIVERED
 ```
 
 **The data connection drops partway through a frame:**
 
 ```
-data:        → data client:  ImageDataHeader(X, attempt=0) + part of the body
+data:        → data client:  ImageDataHeader(X, seq=N, attempt=0) + part of the body
              (connection lost; the client discards the partial frame)
 data client  → data:    Hello(role=2)             (reconnect)
 data:        → data client:  Hello(role=2)
-data:        → data client:  ImageDataHeader(X, attempt=1) + body
+data:        → data client:  ImageDataHeader(X, seq=N, attempt=1) + body
 data client  → data:    DataAck
 ```
 
 **The acknowledgement is lost:**
 
 ```
-data:        → data client:  ImageDataHeader(X, attempt=0) + body
+data:        → data client:  ImageDataHeader(X, seq=N, attempt=0) + body
 data client  → data:    DataAck                   (lost with the connection)
              (reconnect)
-data:        → data client:  ImageDataHeader(X, attempt=1) + body
-data client  → data:    DataAck                   (X already received: copy discarded)
+data:        → data client:  ImageDataHeader(X, seq=N, attempt=1) + body
+data client  → data:    DataAck                   (seq N already received: copy discarded)
 ```
 
 ## 10. Differences from improvements.md §3.4
 
-- **`MessageHeader` has an `event` field** (§2, §5), so clients can follow a frame's progress and the camera's state without parsing text. The header is 26 bytes, not 25.
+- **`image_id` is opaque to the server.** It is never checked, and a repeated or zero `image_id` is accepted. improvements §3.4 had the server refuse a repeated cookie; that is dropped.
+- **A server-assigned `frame_seq`** is added to `MessageHeader` and `ImageDataHeader`. It identifies a frame for deduplication and event matching, since `image_id` may repeat.
+- **`MessageHeader` has an `event` field** (§2, §5), so clients can follow a frame's progress and the camera's state without parsing text. With `frame_seq` the header is 34 bytes.
 - **`FRAME_FAILED` has status `ERROR`,** not `INFO`, because it is a camera error that principle 14 says to report.
-- **`ImageDataHeader` has a `format_modifier` field.** libcamera describes the sensor's packed raw format as a fourcc *plus* a modifier, and without it a client can't tell packed from unpacked data. The header is 71 bytes.
+- **`ImageDataHeader` has a `format_modifier` field.** libcamera describes the sensor's packed raw format as a fourcc *plus* a modifier, and without it a client can't tell packed from unpacked data. With `frame_seq` the header is 79 bytes.
 - **Fields are named in `snake_case`** (`frame_duration`, `analogue_gain`) on both sides.
 - **Newest client wins only after a valid handshake** (§3.3), so a failed or stray connection can't knock off a working client.
 - **`STATUS` text has a fixed `key: value` format** (§4.5).
-- **`request_id` 0 and `image_id` 0 are reserved** to mean "none", so `CAPTURE` refuses `image_id` 0.
+- **`request_id` 0 is reserved** to mean "none" (for unprompted messages).
 - **Fixed limits and timeouts** are given values: `MAX_CONTROL_PAYLOAD`, `MAX_MESSAGE_TEXT`, `MESSAGE_BACKLOG`, `HANDSHAKE_TIMEOUT`, `MAX_FRAME_BYTES`.

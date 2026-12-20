@@ -90,7 +90,7 @@ Updated at the end of each stage.
 
 | Stage | Status | Pi check | Handoff notes |
 |---|---|---|---|
-| P | written, awaiting user review | n/a | protocol.md §10 lists where it departs from improvements §3.4: an `event` field in `MessageHeader`, `format_modifier` in `ImageDataHeader`, `FRAME_FAILED` as `ERROR`, newest-wins only after a valid handshake (S2 implements newest-wins before handshakes exist; S5 moves it after the handshake), fixed `STATUS` text, reserved zero IDs, and fixed limits. The expected `pixel_format`/`format_modifier` values (§6.1) are unverified and must be checked on the Pi in S5. improvements.md was not changed to match (not on the Touch list). |
+| P | written, awaiting user review | n/a | protocol.md §10 lists where it departs from improvements §3.4: an `event` field in `MessageHeader`, `format_modifier` in `ImageDataHeader`, `FRAME_FAILED` as `ERROR`, newest-wins only after a valid handshake (S2 implements newest-wins before handshakes exist; S5 moves it after the handshake), fixed `STATUS` text, `request_id` 0 reserved, `image_id` opaque to the server (never checked; repeats and 0 allowed, at the user's request) with a server-assigned `frame_seq` used for deduplication and event matching instead, and fixed limits. The expected `pixel_format`/`format_modifier` values (§6.1) are unverified and must be checked on the Pi in S5. improvements.md was not changed to match (not on the Touch list). |
 | A1 | not started | n/a | |
 | S0 | not started | | |
 | S1 | not started | | |
@@ -142,12 +142,12 @@ This is a document-only stage. A1 and S5 both implement from what it produces.
   - `CaptureHandle.state` following the INFO messages;
   - frames received through `on_frame` and through `wait_for_frame`, in order;
   - each acknowledgement sent only after the frame is on the queue;
-  - a duplicate frame acknowledged and skipped;
+  - a duplicate frame (same `frame_seq`) acknowledged and skipped, while two frames with the same `image_id` are both kept;
   - a drop partway through a frame, then a reconnect: the frame is received exactly once;
   - a full queue stops reading and acknowledging, and nothing is lost when it drains;
   - the dispatcher survives a listener that raises;
   - no thread left running after `close()`;
-  - the loss test against the fake server: 1000 captures with random drops, every cookie received exactly once.
+  - the loss test against the fake server: 1000 captures with random drops, every capture (by `frame_seq`) received exactly once, including captures that reuse an `image_id`.
 
 ### S0: Server groundwork
 
@@ -212,7 +212,7 @@ The goal is to make the later server stages checkable on the PC, without changin
 - **Touch:** `server/main.cpp`, `server/servers.h`, new `server/pending_frames.h` (or similar), `server/tests/`.
 - **Tasks:**
   1. **Keep the frame bookkeeping free of libcamera** (principle 7). Put it in a class such as `PendingFrames<Handle>`. It owns the FIFO of `{handle, image_id, state}` and the free list, under one mutex, and has the operations from the table in improvements §3.3: take a free handle, mark ready, front to in flight, release the front, reset in flight on disconnect. `Main` uses `libcamera::Request*` as the handle; the tests use plain ints.
-  2. **A pool of requests, created once.** In `Main`, one `Request` per framebuffer at startup, reused with `reuse(ReuseBuffers)`. Each frame's `image_id` is stored in the pending list, not in the request's cookie. `bufferIndex` and `bufferIndexMutex` are removed.
+  2. **A pool of requests, created once.** In `Main`, one `Request` per framebuffer at startup, reused with `reuse(ReuseBuffers)`. Each frame's `image_id` and `frame_seq` are stored in the pending list, not in the request's cookie. `bufferIndex` and `bufferIndexMutex` are removed.
   3. **Send one frame at a time.** `DataServer` sends the front frame when it's `Ready` and a client is connected. "Delivered" means **fully written** until S5. On disconnect, the in-flight frame goes back to `Ready` and is resent from its header.
   4. **Captures allowed with no data client connected,** with the reply text from improvements §3.3. Captures are refused when the pool is empty.
   5. **`STATUS` reports:** capturing / ready / in flight / free counts, and whether a data client is connected.

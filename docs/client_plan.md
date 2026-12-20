@@ -76,7 +76,7 @@ ctrl.start()                                      # returns at once; connects an
 
 ctrl.set_exposure(10_000)                         # microseconds; checked before sending
 ctrl.set_gain(2.0)
-handle = ctrl.capture()                           # chooses a unique random 64-bit cookie if none is given
+handle = ctrl.capture(image_id=None)              # image_id is your own label; random 64-bit if not given
 reply = ctrl.status().result(timeout=2)           # waits for the matching reply
 
 ctrl.close()                                      # or: with ControlClient(config) as ctrl: ...
@@ -84,7 +84,8 @@ ctrl.close()                                      # or: with ControlClient(confi
 
 - Commands raise `NotConnectedError` if the control socket is down. They are not queued silently.
 - Every command returns a `CommandHandle`, which behaves like a `concurrent.futures.Future`. It completes with the server's reply, matched by `request_id`. An `ERROR` reply sets a `CommandError`.
-- `capture()` returns a `CaptureHandle`, which also carries the `image_id`. Its `state` follows the server's INFO messages (captured / delivered / failed), so a capture never stays pending without anyone knowing.
+- `capture()` returns a `CaptureHandle`, which carries the `image_id` and, once the reply arrives, the server's `frame_seq`. Its `state` follows the server's INFO messages (captured / delivered / failed), matched by `frame_seq` because `image_id` may repeat, so a capture never stays pending without anyone knowing.
+- `capture()` is never resent automatically after a disconnect: the server doesn't refuse repeats, so a resend could capture twice.
 
 ### Data
 
@@ -95,11 +96,11 @@ data.on_frame_failed(lambda f: log(f.image_id))   # the camera reported this fra
 data.start()
 
 frame = data.wait_for_frame(timeout=10)           # alternative for scripts: blocking pull
-frame = data.wait_for_frame(image_id=handle.image_id, timeout=10)
+frame = data.wait_for_frame(image_id=handle.image_id, timeout=10)   # first frame with this label
 ```
 
-- A **`Frame`** holds the header fields (`image_id`, `timestamp`, `exposure`, `gain`, `frame_duration`, `width`, `height`, `stride`, `pixel_format`, `attempt`) and the raw bytes. `frame.to_array()` unpacks it to a `uint16` numpy array the first time it's called, using the geometry from the header.
-- **Order of work for each frame:** receive the whole frame, skip it if it's a duplicate, put it on the API's queue, *then* acknowledge it, then hand it to listeners. The acknowledgement therefore never waits for user code (improvements.md §4). Duplicates are still acknowledged.
+- A **`Frame`** holds the header fields (`image_id`, `frame_seq`, `timestamp`, `exposure`, `gain`, `frame_duration`, `width`, `height`, `stride`, `pixel_format`, `attempt`) and the raw bytes. `frame.to_array()` unpacks it to a `uint16` numpy array the first time it's called, using the geometry from the header.
+- **Order of work for each frame:** receive the whole frame, skip it if it's a duplicate (same `frame_seq`), put it on the API's queue, *then* acknowledge it, then hand it to listeners. The acknowledgement therefore never waits for user code (improvements.md §4). Duplicates are still acknowledged.
 - `queue_size` limits how many frames can wait for listeners. When the queue is full, the reader stops before acknowledging, which pushes back on the server instead of dropping frames.
 
 ### Both together
