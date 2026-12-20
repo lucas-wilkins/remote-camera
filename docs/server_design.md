@@ -40,7 +40,11 @@ The server only captures and moves bytes. Unpacking, display and analysis all ha
 
 ### 6a. One client for control
 
-**Why:** Laziness. Implementing more is more work, but it would be better to have multiple control clients, especially for the responses to control commands.
+**Why:** Single controller is all that is needed
+
+### 6b. Multiple clients for messages
+
+**Why:** It might be good for multiple devices to know what's going on, even though they're not in control
 
 ### 7. The network code knows nothing about the camera
 

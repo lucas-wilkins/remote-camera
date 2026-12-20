@@ -118,7 +118,8 @@ while (running_) {
 **Newest client wins.** The single worker currently can't accept a new client while it is serving an old one. The usual reconnect case is a client restarted after a crash or a network blip, while the server still holds the old half-open connection. To handle it, the listening fd is added to the same `poll` set. When it becomes readable, the worker accepts the new connection, closes the old one, logs "Client replaced (from <address>)", and continues with the new fd. A reconnect then takes effect immediately instead of waiting for keepalive to time out, and so do any resends it triggers. The `accept`/replace logic lives in `TCPServer`, so `mainLoop` subclasses get it for free through a helper such as `pollClient(extraFds, timeout)`.
 
 - On the **data port** this is principle 6: there is always exactly one destination. Note that a client on a *different* machine connecting to the data port also takes over. That's intended (it's how the data is redirected), and the log line records where from.
-- On the **control and message ports** it is a stopgap under principle 6a. A second controller would kick the first one off. If multiple control clients are added later (§7), these ports change to accepting several clients instead.
+- On the **control port** it is a stopgap under principle 6a. A second controller would kick the first one off. If multiple control clients are added later (§7), this port changes to accepting several clients instead.
+- The **message port does not use it.** It accepts several clients at once (up to 8) and sends every message to all of them, each with its own capped queue, so loggers and monitors can listen alongside the controller. A new connection replaces an old one only if it has the same `client_id`, or if the limit is reached (then the oldest goes). See [protocol.md](protocol.md) §3.3 and §5.3.
 
 Polling the listening fd also means `run()` never blocks in `accept()`. That fixes the shutdown hang.
 
@@ -373,8 +374,8 @@ The API's fake server and a small Python test script can run these by hand or in
 
 This isn't part of the plan above, but the plan leaves room for it. When it's wanted:
 
-- The control and message ports accept several clients instead of "newest wins". Each client gets its own read buffer on the control side, and its own send queue on the message side.
-- Replies go to the message client with the same `client_id` as the control client that sent the command. Messages not about one command, such as frame progress, settings changes made by another controller, or errors, go to all of them, so every controller sees the camera's state.
+- The control port accepts several clients instead of "newest wins", each with its own read buffer. The message port already accepts several clients and broadcasts every message to all of them.
+- Replies are already broadcast, with `client_id` and `request_id` saying whose they are, so each controller picks out its own. Frame progress, settings changes made by another controller, and errors reach every controller the same way.
 - Captures from any controller go into the same `pending_` list and the same single data client (principle 6). The server never needs cookies to be unique; controllers that share a data client may want their own convention for telling their frames apart.
 - `SET_EXPOSURE` / `SET_GAIN` from one controller change the settings for all. That needs no locking beyond what exists, but the broadcast "settings changed" message matters so that controllers don't each assume their own value.
 

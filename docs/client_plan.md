@@ -21,7 +21,12 @@ These are reference material only.
 
 ## 2. Design principles for the API
 
-1. **Two independent clients, matching the server's principle 5.** `ControlClient` handles the control and message sockets. `DataClient` handles the data socket. Either can be used without the other, in different processes or on different machines. A small `RemoteCamera` wrapper combines them for the common case where one program does both.
+1. **Three independent clients, matching the server's principle 5.** Any of them can be used without the others, in different processes or on different machines:
+   - `MessageClient` only listens on the message socket. Several can be connected at once (protocol.md §3.3), for loggers, monitors and the like.
+   - `ControlClient` sends commands on the control socket. It also opens its own message connection, with the same `client_id`, because that is where replies arrive.
+   - `DataClient` receives frames on the data socket.
+
+   A small `RemoteCamera` wrapper combines `ControlClient` and `DataClient` for the common case where one program does both.
 2. **No GUI and no plotting in the API.** Only the standard library and numpy. Qt support is a separate module (`qt.py`) that is only imported when used.
 3. **Events are pushed to listeners**, and blocking calls are offered alongside them for scripts. A program can register callbacks, or simply call `wait_for_frame()`.
 4. **Connections look after themselves.** The API detects disconnects, reconnects with backoff, and reports each change as an event. Callers don't have to manage sockets.
@@ -38,7 +43,8 @@ client_api/
   protocol.py        # constants, struct formats, encode/decode (protocol.md v1)
   transport.py       # connect, recv_exact, keepalive, reconnect loop with backoff
   events.py          # event dataclasses, listener registry, dispatcher thread
-  control.py         # ControlClient
+  messages.py        # MessageClient
+  control.py         # ControlClient (uses a MessageClient internally for replies)
   data.py            # DataClient
   frame.py           # Frame, raw unpacking (based on client/read_raw.py, fixed)
   camera.py          # RemoteCamera = ControlClient + DataClient
@@ -66,11 +72,27 @@ class ConnectionConfig:
     connect_timeout: float = 5.0
 ```
 
+### Messages
+
+```python
+msgs = MessageClient(config)
+msgs.on_message(lambda m: print(m.status, m.event, m.text))   # every message the server sends
+msgs.on_connection(lambda e: print(e.state))
+msgs.start()
+
+m = msgs.wait_for_message(timeout=5)              # alternative for scripts: blocking pull
+msgs.close()
+```
+
+- Read-only: it sends nothing after the handshake.
+- It sees everything sent on the message port: replies to every control client, frame events and camera events. Each `Message` carries `client_id` and `request_id`, so a subscriber can tell replies apart if it wants to.
+- No backlog: messages sent while it is disconnected are gone. After each (re)connect the server sends the current camera state first.
+
 ### Control
 
 ```python
 ctrl = ControlClient(config)
-ctrl.on_message(lambda m: print(m.text))          # any server message, including pushed camera errors
+ctrl.on_message(lambda m: print(m.text))          # every message on its message connection, as for MessageClient
 ctrl.on_connection(lambda e: print(e.state))      # connected / disconnected / reconnecting
 ctrl.start()                                      # returns at once; connects and reconnects in the background
 
@@ -82,7 +104,8 @@ reply = ctrl.status().result(timeout=2)           # waits for the matching reply
 ctrl.close()                                      # or: with ControlClient(config) as ctrl: ...
 ```
 
-- Commands raise `NotConnectedError` if the control socket is down. They are not queued silently.
+- `ControlClient` owns a control connection and a message connection, which it connects and reconnects together, with one `client_id`. It matches replies by `client_id` and `request_id`, ignoring replies meant for other control clients, and passes every message to its own `on_message` listeners.
+- Commands raise `NotConnectedError` if either of its sockets is down. They are not queued silently.
 - Every command returns a `CommandHandle`, which behaves like a `concurrent.futures.Future`. It completes with the server's reply, matched by `request_id`. An `ERROR` reply sets a `CommandError`.
 - `capture()` is a command like the others: its `CommandHandle` completes with the server's reply, and `handle.image_id` gives the label that was sent. The API does not track what happens to captures afterwards. The server's frame events (`FRAME_CAPTURED`, `FRAME_DELIVERED`, `FRAME_FAILED`, protocol.md §5) reach the program through `on_message` with their `event`, `image_id` and `frame_seq` decoded, so a program that wants to follow its captures can subscribe to them. The API only passes them on.
 - Commands are never resent automatically. If the connection drops before a reply arrives, the handle fails with `NotConnectedError` and the program decides what to do.
@@ -113,7 +136,7 @@ with RemoteCamera(config) as cam:                 # starts both clients
 
 ### Events
 
-Events are small frozen dataclasses: `ConnectionEvent(socket, state, reason)`, `Message(text, status, event, request_id, image_id, frame_seq)`, `Frame`, `FrameFailed`. Listeners are registered with `on_*()`, which returns a handle that can be used to remove them.
+Events are small frozen dataclasses: `ConnectionEvent(socket, state, reason)`, `Message(text, status, event, client_id, request_id, image_id, frame_seq)`, `Frame`, `FrameFailed`. Listeners are registered with `on_*()`, which returns a handle that can be used to remove them.
 
 **Which thread runs listeners.** Each client has one dispatcher thread that calls listeners in order. A slow listener therefore delays later events but never the socket reader. A listener that raises is logged and reported as an event, and never stops the dispatcher. GUIs use `qt.py` instead, which turns each event into a Qt signal so the handler runs on the GUI thread.
 
@@ -123,7 +146,7 @@ Events are small frozen dataclasses: `ConnectionEvent(socket, state, reason)`, `
 
 ## 5. Phases
 
-1. **Core API.** `protocol.py`, `transport.py` (keepalive, `TCP_NODELAY`, reconnect), `events.py`, `frame.py`, `ControlClient`, `DataClient` and `RemoteCamera`, all speaking v1. `tests/fake_server.py` speaks v1, including holding frames until acknowledged and resending them.
+1. **Core API.** `protocol.py`, `transport.py` (keepalive, `TCP_NODELAY`, reconnect), `events.py`, `frame.py`, `MessageClient`, `ControlClient`, `DataClient` and `RemoteCamera`, all speaking v1. `tests/fake_server.py` speaks v1, including holding frames until acknowledged and resending them.
 2. **Qt adapter.** `qt.py`.
 
 The API is tested against the fake server until the server reaches v1 ([execution.md](execution.md) stage S5). After that, it is tested against the real server as well.

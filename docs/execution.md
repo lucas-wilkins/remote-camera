@@ -132,13 +132,14 @@ This is a document-only stage. A1 and S5 both implement from what it produces.
 - **Read:** client_plan.md (all), protocol.md, improvements §4.
 - **Touch:** `client_api/`, and `docs/protocol.md` only to correct mistakes found while implementing it. Each correction is listed in the handoff notes.
 - **Tasks:** client_plan §5 phase 1:
-  - **Modules:** `protocol.py`, `transport.py`, `events.py`, `frame.py` (geometry from the header, correct stride), `control.py`, `data.py`, `camera.py`, `__init__.py`.
+  - **Modules:** `protocol.py`, `transport.py`, `events.py`, `frame.py` (geometry from the header, correct stride), `messages.py`, `control.py`, `data.py`, `camera.py`, `__init__.py`.
   - **`tests/fake_server.py`:** speaks v1 as protocol.md specifies, including hold-until-acked and resend. It can be told to drop a connection partway through a frame, send a frame twice, report a failed frame, or reject a capture.
 - **Acceptance:** `python -m unittest discover -s client_api/tests -t .` passes, covering:
   - the protocol.md test vectors, both encoding and decoding;
   - frame unpacking, including a row width that's a multiple of 32 bytes;
   - the handshake, including a wrong version being rejected;
-  - command replies matched by `request_id`, and `CommandError` on an ERROR reply;
+  - command replies matched by `client_id` and `request_id`, replies for another control client ignored, and `CommandError` on an ERROR reply;
+  - several `MessageClient`s and a `ControlClient` connected at once all receive every message, in the same order;
   - frames received through `on_frame` and through `wait_for_frame`, in order;
   - each acknowledgement sent only after the frame is on the queue;
   - a duplicate frame (same `frame_seq`) acknowledged and skipped, while two frames with the same `image_id` are both kept;
@@ -191,19 +192,22 @@ The goal is to make the later server stages checkable on the PC, without changin
   2. **`SendServer` waits with `poll`:** a single `poll` on the client fd plus an `eventfd`, replacing the condition variable. The queue is locked for both push and take.
   3. **Write errors end the connection,** and the server goes back to waiting for a client. They are never swallowed.
   4. **On the message port, readable means closed.** For now `DataServer` treats it the same way; acknowledgements arrive in S5.
-  5. **Newest client wins.** `poll` also watches the listening fd, and a new client replaces the old one. This lives in `TCPServer` as a helper that `mainLoop`s use.
+  5. **Newest client wins on the control and data ports.** `poll` also watches the listening fd, and a new client replaces the old one. This lives in `TCPServer` as a helper that `mainLoop`s use.
+  8. **Several clients on the message port.** `MessageServer` keeps a list of up to 8 clients and sends every message to all of them, each with its own queue capped at 1000 messages; a client over the cap, or whose write fails or times out, is dropped without affecting the others. A 9th connection closes the oldest. (Replacing a connection with the same `client_id` needs the handshake, so it comes in S5.)
   6. **Thread-safe connection state.** `connected_` and `client_fd_` become atomic. Only the worker thread touches its fd. `errorMessageCallback_` is removed.
   7. **Data sent in chunks:** `DataServer` writes about 1 MB at a time and runs `poll` between chunks.
 - **Acceptance:** builds in WSL. New `server_tests` for each of the following:
   - a client closes, and the server accepts the next client;
-  - a second client replaces the first;
+  - a second client replaces the first, on the control and data ports;
+  - on the message port, three clients all receive every message in the same order; a stalled one is dropped while the others carry on; a 9th connection closes the oldest;
   - a client that stops reading is dropped after the send timeout, and the worker thread is not stuck;
   - `stop()` returns within 1 s with no client connected;
   - messages pushed from several threads are all delivered.
 - **Pi check:**
   1. Disconnect and reconnect each of the three `client/` sockets. Each port takes a new client.
-  2. Kill the `client/` GUI while a frame is being sent, restart it, and capture again. It works.
-  3. Turn the client machine's network off for 30 s, then back on. The server logs the disconnects within about 15 s, and the client can reconnect.
+  2. Connect a second listener to the message port (for example `nc <pi> 10002 | xxd`) while the `client/` GUI is running. Both receive the messages.
+  3. Kill the `client/` GUI while a frame is being sent, restart it, and capture again. It works.
+  4. Turn the client machine's network off for 30 s, then back on. The server logs the disconnects within about 15 s, and the client can reconnect.
 
 ### S3: Request pool, hold and resend
 
@@ -253,9 +257,9 @@ The goal is to make the later server stages checkable on the PC, without changin
 - **Read:** protocol.md (this is the specification; improvements §3.4 is only background), improvements §5 step 4, the A1 handoff notes, and the public API in `client_api/`.
 - **Touch:** `server/` only.
 - **Tasks:** implement protocol.md on the server:
-  - the handshake on all ports;
+  - the handshake on all ports, with newest-wins and message-client replacement happening only after a valid `Hello` (protocol.md §3.3);
   - framed control messages with an accumulating read buffer and length limits;
-  - framed messages, discarded while no message client is connected, with the current camera state sent first on each new connection;
+  - framed messages, broadcast to every message client, discarded while none is connected, with the current camera state sent first to each new one;
   - INFO progress messages for each frame;
   - the v1 data header, filled from the request (including gain and geometry from the stream configuration);
   - `DataAck` read on the data socket, with the switch to releasing a frame on **acknowledgement**;
@@ -265,7 +269,7 @@ The goal is to make the later server stages checkable on the PC, without changin
 - **Acceptance:**
   - `server_tests` check the test vectors in protocol.md.
   - `server/tests/test_sim.py` is moved to v1 and still passes. It speaks raw sockets, so it can send things the API never would.
-  - A short smoke test, `server/tests/test_sim_api.py`, uses `client_api` against `server_sim`: connect both clients, capture 10 frames, receive all 10. If this fails because protocol.md is wrong or ambiguous, stop and report it rather than changing `client_api/` or protocol.md.
+  - A short smoke test, `server/tests/test_sim_api.py`, uses `client_api` against `server_sim`: connect a `ControlClient`, a `DataClient` and a separate `MessageClient`, capture 10 frames, receive all 10, and check the `MessageClient` saw the replies and frame events too. If this fails because protocol.md is wrong or ambiguous, stop and report it rather than changing `client_api/` or protocol.md.
   - New sim tests: an ack before the frame is complete is a protocol error; an extra ack is a protocol error; a wrong version is rejected; two control frames in one `send()`, and one frame sent byte by byte, are both handled.
 - **Pi check:** postponed to stage I. From this stage on, the `client/` programs no longer work with the server.
 

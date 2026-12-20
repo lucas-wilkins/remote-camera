@@ -15,7 +15,7 @@ This is the byte-exact specification of the protocol between the remote-camera s
 - **Byte order:** every integer and float is **little-endian**. Floats are IEEE 754 binary32.
 - **Packing:** every struct is packed, with no padding. C++ uses `#pragma pack(push, 1)`; Python uses `struct` format strings that start with `<`, which also means no padding.
 - **Text** is UTF-8, with no terminating NUL and no trailing newline.
-- **One client per port.** A new client that completes a valid handshake replaces the existing one on that port (§3.3).
+- **Clients per port.** The control and data ports have one client each: a new client that completes a valid handshake replaces the existing one (§3.3). The message port accepts up to `MAX_MESSAGE_CLIENTS` clients at once, and every message is sent to all of them (§5.3).
 - **`request_id` 0 means "none"**, so clients never use it for a command.
 - **`image_id` belongs to the clients.** The control client chooses it in `CAPTURE`, and the server copies it unchanged into the messages and the data header for that frame. The server never checks, compares or refuses it: any value, 0 and repeats included. It exists only so the control and data clients, which may be separate programs, can do their own bookkeeping.
 - **`frame_seq` belongs to the server.** It is the server's own number for each accepted capture, and is what identifies a frame on the wire: the data client uses it to recognise a resent frame, and the control client to match events to its captures (§5.1, §6). It starts at a random 64-bit value when the server starts and goes up by 1 for each accepted `CAPTURE`, wrapping at 2^64, so it doesn't repeat across server restarts in practice.
@@ -76,7 +76,8 @@ This is the byte-exact specification of the protocol between the remote-camera s
 |---|---|---|
 | `MAX_CONTROL_PAYLOAD` | 4096 bytes | `ControlHeader.length`; larger is a protocol error |
 | `MAX_MESSAGE_TEXT` | 4096 bytes | `MessageHeader.length`; the server truncates longer text. A client treats a larger value as a protocol error |
-| `MAX_QUEUED_MESSAGES` | 1000 messages | messages waiting to be written to a connected message client; newer ones are discarded beyond this |
+| `MAX_MESSAGE_CLIENTS` | 8 | message-port connections open at once |
+| `MAX_QUEUED_MESSAGES` | 1000 messages | messages waiting to be written to one message client; beyond this that client's connection is ended, so a slow subscriber can't hold the others back |
 | `HANDSHAKE_TIMEOUT` | 5 s | time the server waits for a complete `Hello` |
 | `MAX_FRAME_BYTES` | 256 MiB | `ImageDataHeader.bytesused`; a client treats a larger value as a protocol error |
 
@@ -104,7 +105,7 @@ struct Hello {
 #pragma pack(pop)
 ```
 
-`client_id` is a random non-zero 64-bit number chosen once per client program instance. A control program uses the same `client_id` on its control and message sockets. The data client chooses its own. The server only uses it for logging and to fill `MessageHeader.client_id`. It never affects which frames are sent where.
+`client_id` is a random non-zero 64-bit number chosen once per client program instance. A control program uses the same `client_id` on its control and message sockets. A data client, or a program that only listens on the message port, chooses its own. The server only uses it for logging and to fill `MessageHeader.client_id`. It never affects which frames are sent where.
 
 ### 3.2 Sequence
 
@@ -118,9 +119,14 @@ struct Hello {
 
 After this, the port's own traffic starts (§4–§6).
 
-### 3.3 Newest client wins
+### 3.3 Accepting a new client
 
-A new connection on a port where a client is already connected first goes through the handshake on its own. **Only once its `Hello` is valid** does it replace the existing client, whose socket the server then closes. A connection that fails its handshake (a port scanner, a stray `telnet`) never disturbs the client already there.
+A new connection always goes through the handshake on its own first. A connection that fails its handshake (a port scanner, a stray `telnet`) never disturbs the clients already there. **Once its `Hello` is valid:**
+
+- **Control and data ports: newest client wins.** The new client replaces the existing one, whose socket the server then closes.
+- **Message port: the new client is added.** Two exceptions, both to cope with a client reconnecting before the server has noticed its old connection is dead:
+  1. If an existing message connection has the same `client_id`, it is closed and replaced.
+  2. If `MAX_MESSAGE_CLIENTS` connections are already open, the oldest is closed to make room.
 
 Replacing the data client counts as the old data connection ending (§6.3): any frame in flight goes back to waiting and is sent again to the new client.
 
@@ -131,7 +137,8 @@ Either side ends a connection on any of these, and the server goes back to waiti
 - TCP keepalive giving up;
 - a protocol error: wrong magic, a length over its limit, or unexpected bytes;
 - the server's 5 s send timeout (the client stopped reading);
-- a new client replacing it (§3.3).
+- a new client replacing it (§3.3);
+- on the message port, more than `MAX_QUEUED_MESSAGES` messages waiting for it.
 
 A protocol error is never answered on the socket where it happened. The server logs it locally and, if it can, sends an `ERROR` message on the message socket.
 
@@ -178,7 +185,7 @@ The client should give each command a different `request_id`, for example a coun
 
 ### 4.4 Replies
 
-**Every complete control frame gets exactly one reply**, sent on the **message port** as a `MessageHeader` (§5) with:
+**Every complete control frame gets exactly one reply**, sent on the **message port**, to every message client like any other message (§5.3), as a `MessageHeader` (§5) with:
 - `client_id` = the `client_id` from the control socket's `Hello`;
 - `request_id` = the command's `request_id`;
 - `image_id` = the payload's `image_id` for `CAPTURE`, otherwise 0;
@@ -186,7 +193,7 @@ The client should give each command a different `request_id`, for example a coun
 - `status` = `OK` or `ERROR`;
 - `event` = `NONE`.
 
-If no message client is connected, the reply is discarded (§5.3). A control client therefore only sends commands while its message socket is connected, and treats a command whose reply hasn't arrived when the message socket drops as unanswered.
+Every message client receives the reply; `client_id` and `request_id` tell the control client which replies are its own, and other subscribers can ignore them or not. If no message client is connected, the reply is discarded. A control client therefore only sends commands while its own message socket is connected, and treats a command whose reply hasn't arrived when that socket drops as unanswered.
 
 | Command | `OK` reply | `ERROR` reply when |
 |---|---|---|
@@ -261,17 +268,19 @@ struct MessageHeader {
 
 Messages are **pushed** as soon as the server has them. Camera errors are never held back until a `STATUS`.
 
-Frame and camera events are information for whoever is subscribed to the message port; nothing in the protocol depends on a client acting on them. They exist so that any subscriber, including several message clients in future (improvements §7), can follow frames and the camera without parsing text.
+Frame and camera events are information for whoever is subscribed to the message port; nothing in the protocol depends on a client acting on them. They exist so that any subscriber can follow frames and the camera without parsing text.
 
-**Per frame**, a control client sees, in order: the `OK` reply to `CAPTURE`; then `FRAME_CAPTURED` followed by `FRAME_DELIVERED`, or `FRAME_FAILED` (which may also be followed by `FRAME_DELIVERED` once the data client has acknowledged the failed frame's header). A `CAPTURE` with an `ERROR` reply gets no events and no `frame_seq`.
+**Per frame**, a message client sees, in order: the `OK` reply to `CAPTURE`; then `FRAME_CAPTURED` followed by `FRAME_DELIVERED`, or `FRAME_FAILED` (which may also be followed by `FRAME_DELIVERED` once the data client has acknowledged the failed frame's header). A `CAPTURE` with an `ERROR` reply gets no events and no `frame_seq`.
 
 A `CAMERA_UNAVAILABLE` that repeats unchanged on every retry is sent once, not on every retry. A new reason, or `CAMERA_AVAILABLE`, is sent when it happens.
 
-### 5.3 No backlog
+### 5.3 Delivery to message clients
 
-Messages are not kept. A message produced while no message client is connected is discarded, and one still queued when the connection ends is discarded with it. Messages are reports, not data: a frame's own outcome always reaches the data client in its header, whatever happens to the messages about it.
+**Every message goes to every message client** connected when it is produced, in the same order for all of them. Each client has its own queue of up to `MAX_QUEUED_MESSAGES`, so one slow or stalled subscriber is disconnected rather than holding up the others.
 
-So that a newly connected client still knows the camera's state, the server's first message after every message-port handshake is the current camera state: an unprompted `CAMERA_AVAILABLE` (`INFO`) or `CAMERA_UNAVAILABLE` (`ERROR`, with the reason). Anything else, such as what happened to earlier captures while it was away, the client finds out with `STATUS` or not at all.
+**No backlog.** Messages are not kept. A message produced while no message client is connected is discarded, and messages still queued for a connection when it ends are discarded with it. Messages are reports, not data: a frame's own outcome always reaches the data client in its header, whatever happens to the messages about it.
+
+So that a newly connected client still knows the camera's state, the server's first message to each new message client, straight after its handshake, is the current camera state: an unprompted `CAMERA_AVAILABLE` (`INFO`) or `CAMERA_UNAVAILABLE` (`ERROR`, with the reason). Anything else, such as what happened to earlier captures while it was away, the client finds out with `STATUS` or not at all.
 
 ### 5.4 Client side
 
@@ -493,5 +502,6 @@ data client  → data:    DataAck                   (seq N already received: cop
 - **Newest client wins only after a valid handshake** (§3.3), so a failed or stray connection can't knock off a working client.
 - **`STATUS` text has a fixed `key: value` format** (§4.5).
 - **`request_id` 0 is reserved** to mean "none" (for unprompted messages).
+- **Several message clients** (§3.3, §5.3): the message port accepts up to `MAX_MESSAGE_CLIENTS` and broadcasts every message to all of them. Control and data stay one client each.
 - **No message backlog.** improvements §3.3 kept up to 1000 messages for a reconnecting client; messages sent while no client is connected are now simply discarded (§5.3). The current camera state is sent on each new connection instead.
 - **Fixed limits and timeouts** are given values: `MAX_CONTROL_PAYLOAD`, `MAX_MESSAGE_TEXT`, `MAX_QUEUED_MESSAGES`, `HANDSHAKE_TIMEOUT`, `MAX_FRAME_BYTES`.
