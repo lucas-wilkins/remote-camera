@@ -18,7 +18,13 @@
 #include <format>
 #include <syncstream>
 #include <poll.h>
+#include <functional>
+#include <queue>
+#include <string>
+#include <netinet/in.h>
+#include <sys/socket.h>
 
+#include "constants.h"
 #include "rc_utils.h"
 
 
@@ -363,6 +369,93 @@ inline void ControlServer::mainLoop()
     std::cout << "ControlServer mainLoop exited" << std::endl;
 }
 
+
+/*
+ * Send servers: a queue of items sent to the client by the worker thread
+ */
+
+
+template <class T>
+class SendServer : public TCPServer
+{
+private:
+
+    std::queue<T> dataQueue;
+    std::mutex mtxSend_;
+    std::condition_variable cvSend_;
+
+
+public:
+    SendServer(int port) : TCPServer(port) {};
+    ~SendServer() = default;
+
+    void send(T data)
+    {
+        dataQueue.push(data);
+        cvSend_.notify_one();
+    }
+
+    virtual void sendFunction(T data) {}
+
+    void mainLoop() override
+    {
+
+        while (running_)
+        {
+            {
+                std::unique_lock<std::mutex> lock(mtxSend_);
+                cvSend_.wait_for(lock, std::chrono::milliseconds(200));
+            }
+
+            if (!running_)
+            {
+                break;
+            }
+
+            while (!dataQueue.empty())
+            {
+                T request = dataQueue.front();
+                dataQueue.pop();
+                sendFunction(request);
+            }
+        }
+    }
+
+
+    void stop() override
+    {
+
+        std::cout << std::format("Stopping TCP Server on {}\n", getPort());
+
+        running_ = false;
+        cvSend_.notify_one();
+
+        std::thread* worker = getWorkerThread();
+
+        if (worker->joinable()) {
+            worker->join();
+        }
+    }
+
+};
+
+class MessageServer : public SendServer<std::string>
+{
+public:
+    MessageServer(int port) : SendServer(port) {};
+
+    void sendFunction(std::string data) override
+    {
+        try
+        {
+            write_all(getClientFd(), data);
+        }
+        catch (const std::runtime_error e)
+        {
+            std::cerr << e.what() << '\n';
+        }
+    }
+};
 
 
 #endif //SERVER_SERVERS_H

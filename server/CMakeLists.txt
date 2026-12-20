@@ -87,3 +87,44 @@ target_link_libraries(test_capture PRIVATE
 target_compile_options(test_capture PRIVATE
         ${LIBCAMERA_CFLAGS_OTHER}
 )
+
+# Compile check: compiles the server sources without linking, so it also works on the PC
+# with the fallback libcamera headers. Only built when asked for.
+
+add_library(server_compile_check OBJECT
+        main.cpp
+        rc_utils.cpp
+)
+
+set_target_properties(server_compile_check PROPERTIES EXCLUDE_FROM_ALL TRUE)
+
+target_include_directories(server_compile_check PRIVATE
+        ${LIBCAMERA_INCLUDE_DIRS}
+)
+
+target_compile_options(server_compile_check PRIVATE
+        ${LIBCAMERA_CFLAGS_OTHER}
+)
+
+
+# Tests for the network code. No libcamera, so they build and run on the PC.
+# Only built when asked for.
+
+find_package(Threads REQUIRED)
+
+add_executable(server_tests
+        tests/main.cpp
+        tests/test_control_server.cpp
+        tests/test_message_server.cpp
+        rc_utils.cpp
+)
+
+set_target_properties(server_tests PROPERTIES EXCLUDE_FROM_ALL TRUE)
+
+target_include_directories(server_tests PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}
+)
+
+target_link_libraries(server_tests PRIVATE
+        Threads::Threads
+)
