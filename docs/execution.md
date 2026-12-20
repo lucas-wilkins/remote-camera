@@ -42,7 +42,15 @@ Why this order:
 - **Only change the files and folders in the stage's "Touch" line.** Anything else found along the way goes into the stage's handoff notes in §5, not into code.
 - **Don't change the wire format before S5.** Stages S1–S4 keep today's protocol.
 - **Server:** C++20 and POSIX only, with no new libraries (principle 13).
-- **API:** the standard library and numpy only. PySide6 is allowed in `client_api/qt.py` and its test, and nowhere else. Tests use the standard library's `unittest`.
+- **API:** the standard library and numpy only. PySide6 is allowed in `client_api/qt.py` and its test, and nowhere else. Tests use pytest: plain test functions with `assert`, shared fixtures in `client_api/tests/conftest.py`, and `pytest.mark.parametrize` for repeated cases. pytest is installed for Python 3.13 on the PC.
+- **Code layout, Python and C++ alike:** the user finds dense code hard to read, so space it out.
+  - A blank line after a docstring or header comment, before the code.
+  - A blank line between blocks that aren't connected: separate guard clauses, `with` blocks, `if` statements and loops.
+  - A blank line between the conceptually different steps of a function, e.g. receive / check / build / record / hand on / acknowledge. A short comment naming a group helps where the step isn't obvious.
+  - When a function or loop body is made of several such groups, a blank line after the `def` or loop header too.
+  - Tests: blank lines between setup, the action and the checks.
+  - No trailing whitespace on blank lines. `client_api/data.py` (`DataClient._serve`) and `client_api/control.py` (`_on_wire_message`) are the reference examples.
+- **Python typing:** every function, method and attribute is annotated; use enums and `Literal`s rather than bare strings or ints for fixed sets of values, and a field that holds text is a `str` (empty when there's none), never `None`.
 
 **Definition of done**, for every stage:
 1. Every automated check in the stage's **Acceptance** list passes on the PC. If a check can't run in the environment, say so; never report it as passed.
@@ -68,7 +76,7 @@ cmake --build server/build-wsl --target server_compile_check server_tests
 cmake --build server/build-wsl --target server_sim      # from S4
 
 # API, from the repository root
-python -m unittest discover -s client_api/tests -t .
+py -3.13 -m pytest client_api/tests
 ```
 
 **If the WSL build fails for reasons outside the stage's code** (missing or mismatched libcamera headers, compiler version, CMake setup), stop and report the error in full. Don't change the header paths, install anything, or work around it. The user decides what to do.
@@ -90,8 +98,8 @@ Updated at the end of each stage.
 
 | Stage | Status | Pi check | Handoff notes |
 |---|---|---|---|
-| P | written, awaiting user review | n/a | protocol.md §10 lists where it departs from improvements §3.4: an `event` field in `MessageHeader`, `format_modifier` in `ImageDataHeader`, `FRAME_FAILED` as `ERROR`, newest-wins only after a valid handshake (S2 implements newest-wins before handshakes exist; S5 moves it after the handshake), fixed `STATUS` text, `request_id` 0 reserved, `image_id` opaque to the server (never checked; repeats and 0 allowed, at the user's request) with a server-assigned `frame_seq` used for deduplication and event matching instead, and fixed limits. The expected `pixel_format`/`format_modifier` values (§6.1) are unverified and must be checked on the Pi in S5. improvements.md was not changed to match (not on the Touch list). |
-| A1 | not started | n/a | |
+| P | done (approved by user) | n/a | protocol.md §10 lists where it departs from improvements §3.4: an `event` field in `MessageHeader`; a server-assigned `frame_seq` in messages and data headers, used for deduplication, with `image_id` opaque to the server (never checked; repeats and 0 allowed); `format_modifier` in `ImageDataHeader`; `FRAME_FAILED` as `ERROR`; newest-wins (control, data) only after a valid handshake; several message clients with every message broadcast to all; no message backlog, with the camera state sent to each new message client; fixed `STATUS` text; `request_id` 0 reserved; fixed limits. S2 implements newest-wins and several message clients before handshakes exist; S5 moves them after the handshake and adds same-`client_id` replacement. The expected `pixel_format`/`format_modifier` values (§6.1) are unverified and must be checked on the Pi in S5. improvements.md and client_plan.md were updated to match where they conflicted. |
+| A1 | done, awaiting user review | n/a | All 50 tests pass (5 runs in a row), run as `py -3.13 -m unittest discover -s client_api/tests -t .`: the default `python` on this PC has no numpy; Python 3.13 has numpy and PySide6. No protocol.md corrections were needed. **Beyond client_plan:** exceptions are in `errors.py` and `ConnectionConfig` in `transport.py` (neither listed in the layout); tests share `tests/util.py`; every client has `wait_connected()`, `on_error()` (a `ListenerError` event when a listener raises) and a `closed` connection state; `MessageClient`/`ControlClient` have `wait_for_message()`. **Listeners or pull, not both:** frames (and messages) go to `on_*` listeners if any are registered, otherwise they wait for `wait_for_*()`, which raises `RuntimeError` while listeners exist. Frames waiting either way count towards `queue_size`; kept messages are capped at 1000, oldest dropped. `close()` hands already-acknowledged frames to listeners first; an unacknowledged frame stays with the server. **Windows finding:** shutting a socket down from another thread does not wake a reader waiting on an idle socket, so each connection has its own stop flag that readers check every 0.2 s. `ControlClient` drops its other socket when one disconnects, and ignores the disconnect it caused, so the two don't keep knocking each other off. **Unpacking:** 10/12-bit CSI-2 packed and unpacked 8–16-bit Bayer; anything else raises `UnsupportedFormatError`. **Typing (after review):** fully annotated; connection states are a `ConnectionState` enum and `ConnectionEvent.reason` is a `str` (empty when there is none); listener lists and queues are generic over their item type; decoding is strict, so an enum value version 1 doesn't define (role, message status or event, frame status) is a `ProtocolError`. No type checker is installed; checked with the editor's Pylance on the package modules. Now 51 tests. **Layout (after review):** all of `client_api/`, tests included, re-spaced with blank lines between unconnected blocks and steps (rule in §2); tests still pass. **pytest (after review):** tests converted from `unittest` to pytest functions with fixtures in `tests/conftest.py` (fake server; connected control and message clients; data-client factory; capture helper; every client closed before the server stops). Parametrized cases bring the count to 73, all passing (4 runs in a row) with `py -3.13 -m pytest client_api/tests`. Not tested against a real server (S5). |
 | S0 | not started | | |
 | S1 | not started | | |
 | S2 | not started | | |
@@ -134,7 +142,7 @@ This is a document-only stage. A1 and S5 both implement from what it produces.
 - **Tasks:** client_plan §5 phase 1:
   - **Modules:** `protocol.py`, `transport.py`, `events.py`, `frame.py` (geometry from the header, correct stride), `messages.py`, `control.py`, `data.py`, `camera.py`, `__init__.py`.
   - **`tests/fake_server.py`:** speaks v1 as protocol.md specifies, including hold-until-acked and resend. It can be told to drop a connection partway through a frame, send a frame twice, report a failed frame, or reject a capture.
-- **Acceptance:** `python -m unittest discover -s client_api/tests -t .` passes, covering:
+- **Acceptance:** `py -3.13 -m pytest client_api/tests` passes, covering:
   - the protocol.md test vectors, both encoding and decoding;
   - frame unpacking, including a row width that's a multiple of 32 bytes;
   - the handshake, including a wrong version being rejected;
@@ -292,7 +300,7 @@ The goal is to make the later server stages checkable on the PC, without changin
 - **Read:** client_plan §2 and §4 (Events).
 - **Touch:** `client_api/qt.py`, `client_api/tests/test_qt.py`.
 - **Tasks:** a `QObject` that relays the API's events as Qt signals, so that handlers run on the GUI thread.
-- **Acceptance:** `test_qt.py`, run with `QT_QPA_PLATFORM=offscreen` against the fake server: a frame and a message arrive as signals on the GUI thread. If PySide6 isn't installed, the test is skipped and the skip is reported.
+- **Acceptance:** `test_qt.py`, run with `QT_QPA_PLATFORM=offscreen` against the fake server: a frame and a message arrive as signals on the GUI thread. If PySide6 isn't installed, the test is skipped (`pytest.importorskip`) and the skip is reported.
 
 ---
 
@@ -310,6 +318,7 @@ You are implementing stage <ID> (<name>) of docs/execution.md in this repository
 3. Read the handoff notes for earlier stages in docs/execution.md §5.
 4. Change only the files that stage's "Touch" line allows. Never modify client/.
    Write only the code the stage asks for. Do not run any git commands.
+   Follow the code layout and typing rules in §2.
 5. Do the stage's tasks. Do not start any other stage's work. Note anything outside the scope
    in the handoff notes instead of doing it.
 6. Run every automated check in the stage's Acceptance list and report the output.

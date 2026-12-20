@@ -51,7 +51,8 @@ client_api/
   qt.py              # QObject with Qt signals, for GUIs; the only module that imports PySide6
   tests/
     fake_server.py   # a fake v1 server built on protocol.py, for the tests
-    test_*.py        # standard-library unittest
+    conftest.py      # pytest fixtures: the fake server and connected clients
+    test_*.py        # pytest
 ```
 
 The API has its own `ConnectionConfig` (below) and doesn't use `client/settings.py`.
