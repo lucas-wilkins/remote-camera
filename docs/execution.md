@@ -123,7 +123,7 @@ This is a document-only stage. A1 and S5 both implement from what it produces.
   - **Constants:** magic numbers as bytes and as little-endian `uint32` values; enum values (roles, command types, message status, frame status); the protocol version.
   - **Connection sequences on each socket:** handshake, the normal exchange, and what ends a connection (improvements §3.2).
   - **The data socket as a state table:** what the server sends, what the client must answer, and what counts as a protocol error.
-  - **Limits:** maximum control payload, message length and message backlog.
+  - **Limits:** maximum control payload, message length and messages queued for a connected client.
   - **Test vectors:** at least one hex dump per struct, which the server and API tests both check against.
 - **Acceptance:** the user reviews and approves protocol.md. Nothing to build.
 
@@ -139,7 +139,6 @@ This is a document-only stage. A1 and S5 both implement from what it produces.
   - frame unpacking, including a row width that's a multiple of 32 bytes;
   - the handshake, including a wrong version being rejected;
   - command replies matched by `request_id`, and `CommandError` on an ERROR reply;
-  - `CaptureHandle.state` following the INFO messages;
   - frames received through `on_frame` and through `wait_for_frame`, in order;
   - each acknowledgement sent only after the frame is on the queue;
   - a duplicate frame (same `frame_seq`) acknowledged and skipped, while two frames with the same `image_id` are both kept;
@@ -256,7 +255,7 @@ The goal is to make the later server stages checkable on the PC, without changin
 - **Tasks:** implement protocol.md on the server:
   - the handshake on all ports;
   - framed control messages with an accumulating read buffer and length limits;
-  - framed messages with the bounded backlog;
+  - framed messages, discarded while no message client is connected, with the current camera state sent first on each new connection;
   - INFO progress messages for each frame;
   - the v1 data header, filled from the request (including gain and geometry from the stream configuration);
   - `DataAck` read on the data socket, with the switch to releasing a frame on **acknowledgement**;

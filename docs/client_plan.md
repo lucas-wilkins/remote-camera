@@ -84,8 +84,8 @@ ctrl.close()                                      # or: with ControlClient(confi
 
 - Commands raise `NotConnectedError` if the control socket is down. They are not queued silently.
 - Every command returns a `CommandHandle`, which behaves like a `concurrent.futures.Future`. It completes with the server's reply, matched by `request_id`. An `ERROR` reply sets a `CommandError`.
-- `capture()` returns a `CaptureHandle`, which carries the `image_id` and, once the reply arrives, the server's `frame_seq`. Its `state` follows the server's INFO messages (captured / delivered / failed), matched by `frame_seq` because `image_id` may repeat, so a capture never stays pending without anyone knowing.
-- `capture()` is never resent automatically after a disconnect: the server doesn't refuse repeats, so a resend could capture twice.
+- `capture()` is a command like the others: its `CommandHandle` completes with the server's reply, and `handle.image_id` gives the label that was sent. The API does not track what happens to captures afterwards. The server's frame events (`FRAME_CAPTURED`, `FRAME_DELIVERED`, `FRAME_FAILED`, protocol.md §5) reach the program through `on_message` with their `event`, `image_id` and `frame_seq` decoded, so a program that wants to follow its captures can subscribe to them. The API only passes them on.
+- Commands are never resent automatically. If the connection drops before a reply arrives, the handle fails with `NotConnectedError` and the program decides what to do.
 
 ### Data
 
@@ -113,7 +113,7 @@ with RemoteCamera(config) as cam:                 # starts both clients
 
 ### Events
 
-Events are small frozen dataclasses: `ConnectionEvent(socket, state, reason)`, `Message(text, status, request_id, image_id)`, `Frame`, `FrameFailed`. Listeners are registered with `on_*()`, which returns a handle that can be used to remove them.
+Events are small frozen dataclasses: `ConnectionEvent(socket, state, reason)`, `Message(text, status, event, request_id, image_id, frame_seq)`, `Frame`, `FrameFailed`. Listeners are registered with `on_*()`, which returns a handle that can be used to remove them.
 
 **Which thread runs listeners.** Each client has one dispatcher thread that calls listeners in order. A slow listener therefore delays later events but never the socket reader. A listener that raises is logged and reported as an event, and never stops the dispatcher. GUIs use `qt.py` instead, which turns each event into a Qt signal so the handler runs on the GUI thread.
 

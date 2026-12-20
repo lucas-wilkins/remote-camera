@@ -167,7 +167,7 @@ libcamera completes requests in the order they were queued, so the front of the 
 
 This keeps the existing zero-copy path: the frame never leaves its camera buffer, and a resend just `mmap`s and writes it again.
 
-**Telling the control client what happened to its frames.** Under principle 5 the control client may never see the data, so the server reports each frame's progress on the message socket as `INFO` messages that carry the cookie: captured, delivered (acknowledged), failed (camera error). The control client can then track its captures without talking to the data client. These messages are informational: if no control client is connected, they go into the message backlog (below) and nothing is lost but the report.
+**Telling the control client what happened to its frames.** Under principle 5 the control client may never see the data, so the server reports each frame's progress on the message socket as `INFO` messages that carry the cookie: captured, delivered (acknowledged), failed (camera error). The control client can then track its captures without talking to the data client. These messages are informational: if no control client is connected they are discarded, and nothing is lost but the report.
 
 **Consequences:**
 
@@ -182,7 +182,7 @@ This keeps the existing zero-copy path: the frame never leaves its camera buffer
 
 - **One lock.** `bufferIndexMutex` and `requestMutex` are merged into a single `requestMutex`, which guards both `pending_` and `freeRequests_`. "Is a buffer free?" and taking it then happen as one step. `bufferIndex` is dropped; the free list replaces it.
 - **Graceful shutdown drains first.** On Ctrl-C the server stops accepting captures and waits until `pending_` is empty, sending and collecting acknowledgements as normal. It prints progress, then exits. A **second** Ctrl-C forces the exit, logging how many frames were not delivered and their IDs. Only then does `~Main` call `camera->stop()` and delete the servers, in that order.
-- **Messages are kept too, within a limit.** `MessageServer` holds a bounded backlog (e.g. the last 1000 messages) while no message client is connected and sends it on reconnect. Messages are reports, not data, so a limit is acceptable. Anything about a frame's fate also reaches the data client in the frame's own header.
+- **Messages are not kept.** While no message client is connected, messages are discarded. Messages are reports, not data, and anything about a frame's fate also reaches the data client in the frame's own header. A newly connected message client is sent the current camera state first (protocol.md §5.3).
 
 ### 3.4 Framing, versioning and acknowledgement (wire format v1)
 
@@ -283,7 +283,7 @@ The sections above deal with network errors. This section covers everything else
 
 A camera that is attached late, or recovers after a fault, is then picked up without anyone having to restart the server remotely. This means splitting `Main`'s constructor into "start network" and a separate, repeatable "open camera" step, which reports failure instead of throwing.
 
-**Camera errors are pushed, not polled.** When a camera error or state change happens, the server sends it straight away on the message socket as an unprompted text message: `client_id` and `request_id` are 0, the status is `ERROR` or `INFO`, and `image_id` is set when the message is about a frame. The control client doesn't have to send `STATUS`, or any other command, to find out. The message is put on `MessageServer`'s queue from whichever thread found the error, the libcamera thread included, and the message worker sends it; no thread other than the message worker does network I/O (principle 8). If no control client is connected, the message goes into the bounded backlog (§3.3) and is sent as soon as one connects. `STATUS` stays as a snapshot of the current state, for example just after connecting, and is never the only way to learn about an error.
+**Camera errors are pushed, not polled.** When a camera error or state change happens, the server sends it straight away on the message socket as an unprompted text message: `client_id` and `request_id` are 0, the status is `ERROR` or `INFO`, and `image_id` is set when the message is about a frame. The control client doesn't have to send `STATUS`, or any other command, to find out. The message is put on `MessageServer`'s queue from whichever thread found the error, the libcamera thread included, and the message worker sends it; no thread other than the message worker does network I/O (principle 8). If no control client is connected, the message is discarded; a client that connects later is sent the current camera state first. `STATUS` stays as a snapshot of the current state, for example just after connecting, and is never the only way to learn about an error.
 
 **Camera errors become messages, not exceptions.** Any libcamera call that can fail is checked, and a failure is pushed as an `ERROR` message as described above (principle 14: "errors with the camera should be sent as text on the control stream"). This covers `acquire`, `configure`, `start`, `allocate`, `queueRequest` and `mmap` of a buffer.
 - A capture whose `queueRequest` fails returns its request to the pool, and the `CAPTURE` gets an error reply.
@@ -301,7 +301,7 @@ A camera that is attached late, or recovers after a fault, is then picked up wit
 
 **No aborts on bad state.** Bad input from a client is rejected with an error or a closed connection (§3.2, §3.4). Never use `assert`, `.at()` with an uncaught `std::out_of_range`, or an unchecked `.value()` on an optional that may be empty (as `metadata.get(...).value()` is used today), on any path a client or the camera can reach. An internal inconsistency, such as the FIFO not matching what the camera returned, is logged and reported as an `ERROR` message, and the server carries on as well as it can.
 
-**No growth over time.** A server that runs for months must not slowly fill memory. The fixed request pool (§3.3) and the bounded message backlog already ensure this for frames and messages. Every other queue or buffer must also have a fixed limit, including the control read buffer and the data client's ack buffer.
+**No growth over time.** A server that runs for months must not slowly fill memory. The fixed request pool (§3.3) and the cap on messages queued for a connected client already ensure this for frames and messages. Every other queue or buffer must also have a fixed limit, including the control read buffer and the data client's ack buffer.
 
 ## 4. Client changes
 
@@ -318,8 +318,7 @@ These are built into the new client API described in [client_plan.md](client_pla
 **Control client** (control and message sockets):
 - **Reconnect its two sockets together**, since replies to its commands arrive on the message socket. Use the same `client_id` on both. Use backoff, as above.
 - **Choose cookies for its own bookkeeping.** The server doesn't care whether they repeat.
-- **Track captures by `frame_seq`** (given in the `CAPTURE` reply) using the `INFO` messages (captured / delivered / failed). Show what's still outstanding, so nothing silently stays pending forever.
-- **Match replies to commands** by `request_id`, and resend a command whose reply didn't arrive before a disconnect. `SET_*` and `STATUS` are safe to repeat. `CAPTURE` is not: if its reply was lost, resending it may capture a second frame. That frame is still delivered, not lost, so the client reports the uncertainty rather than resending automatically.
+- **Match replies to commands** by `request_id`. A command whose reply didn't arrive before a disconnect is reported as failed, not resent automatically: resending `CAPTURE` could capture a second frame.
 
 **Both:**
 - **Receive timeouts** (`sock.settimeout`) plus keepalive on all sockets. `TCP_NODELAY` on the data and control sockets.
@@ -334,7 +333,7 @@ Each step can be shipped on its own and leaves things better than before:
 2. **Connection lifecycle:** `SendServer` with `poll` + `eventfd`, write errors end the connection, keepalive, send timeout, polling the listening fd with "newest wins", atomic state, and removal of `errorMessageCallback_`. (At this point disconnects are detected and reconnects work.)
 3. **Request pool, hold and resend:** one request per framebuffer created at startup and reused, the `pending_` FIFO and free list under a single lock, the in-flight frame reset to `Ready` and resent when the connection ends, captures allowed with no data client, refusal when the pool is empty, and the draining shutdown. Without acknowledgements yet, a frame is treated as delivered once it has been fully written. That closes most of the loss window: a frame cut off mid-send is resent. Only frames lost in the kernel send buffer remain at risk.
 4. **Wire format v1:** handshake, framed control and message sockets, the new data header, `DataAck` on the data socket, and the switch from "fully written" to "acknowledged" as the point a frame is released and the next one sent. This closes the loss window completely. It is the only step that breaks compatibility, so it changes both ends at once, and the version field makes that safe from then on.
-5. **Clients:** the data client's ack/dedupe/reconnect logic and the control client's reconnect and capture tracking. These ship together with step 4.
+5. **Clients:** the data client's ack/dedupe/reconnect logic and the control client's reconnect and reply matching. These ship together with step 4.
 6. **Camera resilience (§3.5):** network started before the camera, the "no camera" state with retries, every libcamera call checked and failures reported, handling of `Camera::disconnected`, and removal of unchecked `.value()`/`.at()`. This step doesn't depend on steps 2–5 and can be done in parallel with them.
 7. *(Only if needed)* A startup option for the buffer count.
 8. *(Later)* Multiple control clients (§7).
@@ -349,7 +348,7 @@ The API's fake server and a small Python test script can run these by hand or in
 | Drop the data link after a frame is fully written but before its ack | Frame is resent on reconnect; the client spots the duplicate, acknowledges it and keeps one copy |
 | Reconnect the data client while its old connection is still open (half-open) | New client replaces the old one at once and receives all outstanding frames |
 | Pull the network cable or turn off Wi-Fi for 30 s during a burst of captures, then restore it | Both sides notice within the keepalive time, the clients reconnect by themselves, and all frames arrive |
-| Disconnect the control client while frames are still being sent | Data keeps flowing and acks keep being accepted; on reconnect the control client receives the backlogged INFO messages |
+| Disconnect the control client while frames are still being sent | Data keeps flowing and acks keep being accepted; on reconnect the control client gets the camera state, and `STATUS` shows what is still outstanding |
 | Disconnect the data client while the control client keeps capturing | Captures are accepted and held; they all arrive once the data client reconnects |
 | Keep capturing while the data client is away until the buffers are full | Further captures are refused with a clear error; held frames all arrive after reconnecting |
 | Restart the data client program (new `client_id`) with frames outstanding | Leftover frames arrive and are kept |
@@ -374,7 +373,7 @@ The API's fake server and a small Python test script can run these by hand or in
 
 This isn't part of the plan above, but the plan leaves room for it. When it's wanted:
 
-- The control and message ports accept several clients instead of "newest wins". Each client gets its own read buffer on the control side, and its own backlog on the message side.
+- The control and message ports accept several clients instead of "newest wins". Each client gets its own read buffer on the control side, and its own send queue on the message side.
 - Replies go to the message client with the same `client_id` as the control client that sent the command. Messages not about one command, such as frame progress, settings changes made by another controller, or errors, go to all of them, so every controller sees the camera's state.
 - Captures from any controller go into the same `pending_` list and the same single data client (principle 6). The server never needs cookies to be unique; controllers that share a data client may want their own convention for telling their frames apart.
 - `SET_EXPOSURE` / `SET_GAIN` from one controller change the settings for all. That needs no locking beyond what exists, but the broadcast "settings changed" message matters so that controllers don't each assume their own value.

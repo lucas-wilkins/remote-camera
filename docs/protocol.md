@@ -76,7 +76,7 @@ This is the byte-exact specification of the protocol between the remote-camera s
 |---|---|---|
 | `MAX_CONTROL_PAYLOAD` | 4096 bytes | `ControlHeader.length`; larger is a protocol error |
 | `MAX_MESSAGE_TEXT` | 4096 bytes | `MessageHeader.length`; the server truncates longer text. A client treats a larger value as a protocol error |
-| `MESSAGE_BACKLOG` | 1000 messages | messages held while no message client is connected |
+| `MAX_QUEUED_MESSAGES` | 1000 messages | messages waiting to be written to a connected message client; newer ones are discarded beyond this |
 | `HANDSHAKE_TIMEOUT` | 5 s | time the server waits for a complete `Hello` |
 | `MAX_FRAME_BYTES` | 256 MiB | `ImageDataHeader.bytesused`; a client treats a larger value as a protocol error |
 
@@ -186,7 +186,7 @@ The client should give each command a different `request_id`, for example a coun
 - `status` = `OK` or `ERROR`;
 - `event` = `NONE`.
 
-If no message client is connected, the reply goes into the backlog (§5.3).
+If no message client is connected, the reply is discarded (§5.3). A control client therefore only sends commands while its message socket is connected, and treats a command whose reply hasn't arrived when the message socket drops as unanswered.
 
 | Command | `OK` reply | `ERROR` reply when |
 |---|---|---|
@@ -261,13 +261,17 @@ struct MessageHeader {
 
 Messages are **pushed** as soon as the server has them. Camera errors are never held back until a `STATUS`.
 
+Frame and camera events are information for whoever is subscribed to the message port; nothing in the protocol depends on a client acting on them. They exist so that any subscriber, including several message clients in future (improvements §7), can follow frames and the camera without parsing text.
+
 **Per frame**, a control client sees, in order: the `OK` reply to `CAPTURE`; then `FRAME_CAPTURED` followed by `FRAME_DELIVERED`, or `FRAME_FAILED` (which may also be followed by `FRAME_DELIVERED` once the data client has acknowledged the failed frame's header). A `CAPTURE` with an `ERROR` reply gets no events and no `frame_seq`.
 
 A `CAMERA_UNAVAILABLE` that repeats unchanged on every retry is sent once, not on every retry. A new reason, or `CAMERA_AVAILABLE`, is sent when it happens.
 
-### 5.3 Backlog
+### 5.3 No backlog
 
-While no message client is connected, the server keeps up to `MESSAGE_BACKLOG` messages, and sends them in order to the next client after its handshake. If the backlog overflows, the oldest are dropped and the first message sent on reconnect is an unprompted `INFO` with `event` `NONE` and the text `"N older messages were dropped"`.
+Messages are not kept. A message produced while no message client is connected is discarded, and one still queued when the connection ends is discarded with it. Messages are reports, not data: a frame's own outcome always reaches the data client in its header, whatever happens to the messages about it.
+
+So that a newly connected client still knows the camera's state, the server's first message after every message-port handshake is the current camera state: an unprompted `CAMERA_AVAILABLE` (`INFO`) or `CAMERA_UNAVAILABLE` (`ERROR`, with the reason). Anything else, such as what happened to earlier captures while it was away, the client finds out with `STATUS` or not at all.
 
 ### 5.4 Client side
 
@@ -489,4 +493,5 @@ data client  → data:    DataAck                   (seq N already received: cop
 - **Newest client wins only after a valid handshake** (§3.3), so a failed or stray connection can't knock off a working client.
 - **`STATUS` text has a fixed `key: value` format** (§4.5).
 - **`request_id` 0 is reserved** to mean "none" (for unprompted messages).
-- **Fixed limits and timeouts** are given values: `MAX_CONTROL_PAYLOAD`, `MAX_MESSAGE_TEXT`, `MESSAGE_BACKLOG`, `HANDSHAKE_TIMEOUT`, `MAX_FRAME_BYTES`.
+- **No message backlog.** improvements §3.3 kept up to 1000 messages for a reconnecting client; messages sent while no client is connected are now simply discarded (§5.3). The current camera state is sent on each new connection instead.
+- **Fixed limits and timeouts** are given values: `MAX_CONTROL_PAYLOAD`, `MAX_MESSAGE_TEXT`, `MAX_QUEUED_MESSAGES`, `HANDSHAKE_TIMEOUT`, `MAX_FRAME_BYTES`.
