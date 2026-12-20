@@ -90,7 +90,7 @@ Updated at the end of each stage.
 
 | Stage | Status | Pi check | Handoff notes |
 |---|---|---|---|
-| P | not started | n/a | |
+| P | written, awaiting user review | n/a | protocol.md §10 lists where it departs from improvements §3.4: an `event` field in `MessageHeader`, `format_modifier` in `ImageDataHeader`, `FRAME_FAILED` as `ERROR`, newest-wins only after a valid handshake (S2 implements newest-wins before handshakes exist; S5 moves it after the handshake), fixed `STATUS` text, reserved zero IDs, and fixed limits. The expected `pixel_format`/`format_modifier` values (§6.1) are unverified and must be checked on the Pi in S5. improvements.md was not changed to match (not on the Touch list). |
 | A1 | not started | n/a | |
 | S0 | not started | | |
 | S1 | not started | | |
