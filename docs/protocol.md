@@ -1,0 +1,479 @@
+# Wire Protocol, Version 1
+
+This is the byte-exact specification of the protocol between the remote-camera server and its clients. The server (stage S5) and the `client_api` package (stage A1) are both built from this document. Where it differs from [improvements.md](improvements.md) §3.4, this document wins; the differences are listed in §10.
+
+## 1. General rules
+
+- **Three TCP ports, each one-directional for its main traffic:**
+
+  | Port | Default | Role value | Main direction | What the client sends after `Hello` |
+  |---|---|---|---|---|
+  | control | 10001 | 0 | client → server | control frames |
+  | message | 10002 | 1 | server → client | nothing |
+  | data | 10003 | 2 | server → client | `DataAck` only |
+
+- **Byte order:** every integer and float is **little-endian**. Floats are IEEE 754 binary32.
+- **Packing:** every struct is packed, with no padding. C++ uses `#pragma pack(push, 1)`; Python uses `struct` format strings that start with `<`, which also means no padding.
+- **Text** is UTF-8, with no terminating NUL and no trailing newline.
+- **One client per port.** A new client that completes a valid handshake replaces the existing one on that port (§3.3).
+- **Reserved zero values:** `request_id` 0 and `image_id` 0 mean "none". Clients never use 0 for either.
+
+## 2. Constants
+
+### Magic numbers
+
+| Name | Bytes on the wire | As `uint32` (little-endian) | Used in |
+|---|---|---|---|
+| `HELLO_MAGIC` | `52 43 41 4D` (`"RCAM"`) | `0x4D414352` | `Hello` |
+| `IMAGE_MAGIC` | `52 49 4D 47` (`"RIMG"`) | `0x474D4952` | `ImageDataHeader` |
+| `ACK_MAGIC` | `52 41 43 4B` (`"RACK"`) | `0x4B434152` | `DataAck` |
+
+### Version
+
+`PROTOCOL_VERSION = 1`
+
+### Enums
+
+| `Role` | Value |
+|---|---|
+| `CONTROL` | 0 |
+| `MESSAGE` | 1 |
+| `DATA` | 2 |
+
+| `ControlType` | Value | Payload |
+|---|---|---|
+| `STATUS` | 0 | none (0 bytes) |
+| `CAPTURE` | 1 | `uint64 image_id` (8 bytes) |
+| `SET_EXPOSURE` | 2 | `int64 exposure_us` (8 bytes) |
+| `SET_GAIN` | 3 | `float32 gain` (4 bytes) |
+
+| `MessageStatus` | Value | Meaning |
+|---|---|---|
+| `OK` | 0 | a command succeeded |
+| `ERROR` | 1 | a command failed, or an error happened on the server or camera |
+| `INFO` | 2 | progress or state change; nothing went wrong |
+
+| `MessageEvent` | Value | `image_id` set | Status | Meaning |
+|---|---|---|---|---|
+| `NONE` | 0 | maybe | any | plain text: a command reply, or a message with no machine-readable meaning |
+| `FRAME_CAPTURED` | 1 | yes | `INFO` | the camera has produced the frame; it is waiting to be sent |
+| `FRAME_DELIVERED` | 2 | yes | `INFO` | the data client has acknowledged the frame; its buffer is free |
+| `FRAME_FAILED` | 3 | yes | `ERROR` | the camera cancelled or failed the frame; it will be sent to the data client with a non-OK status and no body |
+| `CAMERA_AVAILABLE` | 4 | no | `INFO` | the camera has been opened and captures are accepted |
+| `CAMERA_UNAVAILABLE` | 5 | no | `ERROR` | the camera could not be opened, or was lost; captures are refused. The text gives the reason |
+
+| `FrameStatus` | Value | Body |
+|---|---|---|
+| `OK` | 0 | `bytesused` bytes of image data |
+| `CANCELLED` | 1 | none; `bytesused` is 0 |
+| `CAMERA_ERROR` | 2 | none; `bytesused` is 0 |
+
+### Limits
+
+| Name | Value | Applies to |
+|---|---|---|
+| `MAX_CONTROL_PAYLOAD` | 4096 bytes | `ControlHeader.length`; larger is a protocol error |
+| `MAX_MESSAGE_TEXT` | 4096 bytes | `MessageHeader.length`; the server truncates longer text. A client treats a larger value as a protocol error |
+| `MESSAGE_BACKLOG` | 1000 messages | messages held while no message client is connected |
+| `HANDSHAKE_TIMEOUT` | 5 s | time the server waits for a complete `Hello` |
+| `MAX_FRAME_BYTES` | 256 MiB | `ImageDataHeader.bytesused`; a client treats a larger value as a protocol error |
+
+## 3. Handshake (all ports)
+
+### 3.1 `Hello`: 15 bytes
+
+| Offset | Size | Type | Field | Value |
+|---|---|---|---|---|
+| 0 | 4 | `uint32` | `magic` | `HELLO_MAGIC` |
+| 4 | 2 | `uint16` | `version` | `PROTOCOL_VERSION` |
+| 6 | 1 | `uint8` | `role` | `Role` of the port |
+| 7 | 8 | `uint64` | `client_id` | see below |
+
+Python: `"<IHBQ"`. C++: `static_assert(sizeof(Hello) == 15)`.
+
+```cpp
+#pragma pack(push, 1)
+struct Hello {
+    uint32_t magic;
+    uint16_t version;
+    uint8_t  role;
+    uint64_t client_id;
+};
+#pragma pack(pop)
+```
+
+`client_id` is a random non-zero 64-bit number chosen once per client program instance. A control program uses the same `client_id` on its control and message sockets. The data client chooses its own. The server only uses it for logging and to fill `MessageHeader.client_id`. It never affects which frames are sent where.
+
+### 3.2 Sequence
+
+1. The client connects and sends `Hello`.
+2. The server reads exactly 15 bytes, waiting at most `HANDSHAKE_TIMEOUT`.
+   - Timeout, or the connection closes: the server closes it. Nothing is sent.
+   - `magic` wrong: the server closes it. Nothing is sent.
+   - `version` not 1, or `role` not this port's role: the server sends its own `Hello` (below) so the client can see why, then closes.
+3. On success the server sends its own `Hello`: `HELLO_MAGIC`, `PROTOCOL_VERSION`, this port's `role`, and the client's `client_id` echoed back.
+4. The client reads exactly 15 bytes and checks `magic`, `version == 1` and `role`. Any mismatch is a protocol error: the client closes the socket and reports it (`ProtocolError`), and does not retry until reconnect backoff allows.
+
+After this, the port's own traffic starts (§4–§6).
+
+### 3.3 Newest client wins
+
+A new connection on a port where a client is already connected first goes through the handshake on its own. **Only once its `Hello` is valid** does it replace the existing client, whose socket the server then closes. A connection that fails its handshake (a port scanner, a stray `telnet`) never disturbs the client already there.
+
+Replacing the data client counts as the old data connection ending (§6.3): any frame in flight goes back to waiting and is sent again to the new client.
+
+### 3.4 What ends a connection
+
+Either side ends a connection on any of these, and the server goes back to waiting for a new client on that port:
+- a failed write or read, or the peer closing;
+- TCP keepalive giving up;
+- a protocol error: wrong magic, a length over its limit, or unexpected bytes;
+- the server's 5 s send timeout (the client stopped reading);
+- a new client replacing it (§3.3).
+
+A protocol error is never answered on the socket where it happened. The server logs it locally and, if it can, sends an `ERROR` message on the message socket.
+
+## 4. Control port
+
+### 4.1 `ControlHeader`: 9 bytes, followed by `length` bytes of payload
+
+| Offset | Size | Type | Field | Value |
+|---|---|---|---|---|
+| 0 | 1 | `uint8` | `type` | `ControlType` |
+| 1 | 4 | `uint32` | `request_id` | chosen by the client, non-zero |
+| 5 | 4 | `uint32` | `length` | payload bytes that follow, at most `MAX_CONTROL_PAYLOAD` |
+
+Python: `"<BII"`. C++: `static_assert(sizeof(ControlHeader) == 9)`.
+
+```cpp
+#pragma pack(push, 1)
+struct ControlHeader {
+    uint8_t  type;
+    uint32_t request_id;
+    uint32_t length;
+};
+#pragma pack(pop)
+```
+
+The client should give each command a different `request_id`, for example a counter starting at 1. The server doesn't check this; it only echoes the value.
+
+### 4.2 Payloads
+
+| Type | Python | Field | Rules |
+|---|---|---|---|
+| `STATUS` | — | — | `length` must be 0 |
+| `CAPTURE` | `"<Q"` | `image_id` | non-zero; must not match a frame the server still holds |
+| `SET_EXPOSURE` | `"<q"` | `exposure_us`, microseconds | 1 to 2,147,483,647 |
+| `SET_GAIN` | `"<f"` | analogue gain | finite and > 0 |
+
+### 4.3 How the server reads it
+
+- The server keeps an accumulating read buffer. One `read` may hold several frames, or part of one. Each complete frame is handled in order, and a partial frame waits for more bytes.
+- `length > MAX_CONTROL_PAYLOAD` is a protocol error: the connection ends.
+- A known `type` with the wrong `length` for its payload: the payload is skipped and the reply is `ERROR`.
+- An unknown `type`: the payload is skipped and the reply is `ERROR` (`"unknown command type N"`). The connection stays open.
+- A payload that breaks the rules in §4.2: `ERROR` reply; nothing changes.
+
+### 4.4 Replies
+
+**Every complete control frame gets exactly one reply**, sent on the **message port** as a `MessageHeader` (§5) with:
+- `client_id` = the `client_id` from the control socket's `Hello`;
+- `request_id` = the command's `request_id`;
+- `image_id` = the payload's `image_id` for `CAPTURE`, otherwise 0;
+- `status` = `OK` or `ERROR`;
+- `event` = `NONE`.
+
+If no message client is connected, the reply goes into the backlog (§5.3).
+
+| Command | `OK` reply | `ERROR` reply when |
+|---|---|---|
+| `STATUS` | the status text (§4.5) | never, unless the server has an internal error |
+| `CAPTURE` | the frame is queued on the camera. If no data client is connected the text says the frame will be held | no camera; all buffers in use; `image_id` 0 or already held; draining for shutdown; the camera refused the request |
+| `SET_EXPOSURE` | the new value, applied to later captures | out of range |
+| `SET_GAIN` | the new value, applied to later captures | not finite, or ≤ 0 |
+
+**Ordering guarantee:** the `OK` reply to a `CAPTURE` is always sent before any `FRAME_*` event about that `image_id`.
+
+### 4.5 `STATUS` text
+
+One `key: value` per line, joined by `\n`, in this order. Clients may parse it; humans can read it.
+
+```
+camera: available
+exposure_us: 10000
+gain: 2.0
+buffers_total: 4
+buffers_free: 2
+capturing: 1
+ready: 0
+in_flight: 1
+data_client: connected
+```
+
+- `camera` is `available` or `unavailable`.
+- `data_client` is `connected` or `disconnected`.
+- `capturing + ready + in_flight + buffers_free = buffers_total`.
+- The server may add new keys at the end in later versions. Clients ignore keys they don't know.
+
+## 5. Message port
+
+### 5.1 `MessageHeader`: 26 bytes, followed by `length` bytes of UTF-8 text
+
+| Offset | Size | Type | Field | Value |
+|---|---|---|---|---|
+| 0 | 8 | `uint64` | `client_id` | control client this replies to; 0 if unprompted |
+| 8 | 4 | `uint32` | `request_id` | the command's `request_id`; 0 if unprompted |
+| 12 | 8 | `uint64` | `image_id` | the frame this is about; 0 if none |
+| 20 | 1 | `uint8` | `status` | `MessageStatus` |
+| 21 | 1 | `uint8` | `event` | `MessageEvent` |
+| 22 | 4 | `uint32` | `length` | text bytes that follow, at most `MAX_MESSAGE_TEXT` |
+
+Python: `"<QIQBBI"`. C++: `static_assert(sizeof(MessageHeader) == 26)`.
+
+```cpp
+#pragma pack(push, 1)
+struct MessageHeader {
+    uint64_t client_id;
+    uint32_t request_id;
+    uint64_t image_id;
+    uint8_t  status;
+    uint8_t  event;
+    uint32_t length;
+};
+#pragma pack(pop)
+```
+
+### 5.2 Kinds of message
+
+| Kind | `request_id` | `event` | Example |
+|---|---|---|---|
+| Command reply | non-zero | `NONE` | `OK` "Exposure set to 10000 us" |
+| Frame progress | 0 | `FRAME_CAPTURED` / `FRAME_DELIVERED` / `FRAME_FAILED` | `INFO` delivered, with `image_id` |
+| Camera state | 0 | `CAMERA_AVAILABLE` / `CAMERA_UNAVAILABLE` | `ERROR` "Camera not found, retrying" |
+| Other unprompted | 0 | `NONE` | `ERROR` "requestCompleted: unexpected request", `INFO` "Draining 3 frames before exit" |
+
+Messages are **pushed** as soon as the server has them. Camera errors are never held back until a `STATUS`.
+
+**Per frame**, a control client sees, in order: the `OK` reply to `CAPTURE`; then `FRAME_CAPTURED` followed by `FRAME_DELIVERED`, or `FRAME_FAILED` (which may also be followed by `FRAME_DELIVERED` once the data client has acknowledged the failed frame's header). A `CAPTURE` with an `ERROR` reply gets no events.
+
+A `CAMERA_UNAVAILABLE` that repeats unchanged on every retry is sent once, not on every retry. A new reason, or `CAMERA_AVAILABLE`, is sent when it happens.
+
+### 5.3 Backlog
+
+While no message client is connected, the server keeps up to `MESSAGE_BACKLOG` messages, and sends them in order to the next client after its handshake. If the backlog overflows, the oldest are dropped and the first message sent on reconnect is an unprompted `INFO` with `event` `NONE` and the text `"N older messages were dropped"`.
+
+### 5.4 Client side
+
+The client sends nothing after `Hello`. Any byte it sends is a protocol error and ends the connection.
+
+## 6. Data port
+
+### 6.1 `ImageDataHeader`: 71 bytes, followed by `bytesused` bytes of image data
+
+| Offset | Size | Type | Field | Value |
+|---|---|---|---|---|
+| 0 | 4 | `uint32` | `magic` | `IMAGE_MAGIC` |
+| 4 | 8 | `uint64` | `image_id` | the cookie from `CAPTURE` |
+| 12 | 1 | `uint8` | `status` | `FrameStatus` |
+| 13 | 2 | `uint16` | `attempt` | 0 the first time this frame is sent, +1 for each resend |
+| 15 | 8 | `uint64` | `timestamp` | wall-clock time of the frame, ns since the Unix epoch (libcamera `FrameWallClock`); 0 if unknown |
+| 23 | 4 | `uint32` | `bytesused` | body bytes that follow; 0 if `status` is not `OK` |
+| 27 | 8 | `int64` | `frame_duration` | µs (libcamera `FrameDuration`); 0 if unknown |
+| 35 | 8 | `int64` | `exposure` | µs actually used (libcamera `ExposureTime` metadata); 0 if unknown |
+| 43 | 4 | `float32` | `analogue_gain` | gain actually used (libcamera `AnalogueGain` metadata); 0 if unknown |
+| 47 | 4 | `uint32` | `width` | pixels |
+| 51 | 4 | `uint32` | `height` | rows |
+| 55 | 4 | `uint32` | `stride` | bytes per row in the body, including padding |
+| 59 | 4 | `uint32` | `pixel_format` | DRM fourcc, from libcamera `PixelFormat::fourcc()` |
+| 63 | 8 | `uint64` | `format_modifier` | DRM modifier, from libcamera `PixelFormat::modifier()` |
+
+Python: `"<IQBHQIqqfIIIIQ"`. C++: `static_assert(sizeof(ImageDataHeader) == 71)`.
+
+```cpp
+#pragma pack(push, 1)
+struct ImageDataHeader {
+    uint32_t magic;
+    uint64_t image_id;
+    uint8_t  status;
+    uint16_t attempt;
+    uint64_t timestamp;
+    uint32_t bytesused;
+    int64_t  frame_duration;
+    int64_t  exposure;
+    float    analogue_gain;
+    uint32_t width;
+    uint32_t height;
+    uint32_t stride;
+    uint32_t pixel_format;
+    uint64_t format_modifier;
+};
+#pragma pack(pop)
+```
+
+`width`, `height`, `stride`, `pixel_format` and `format_modifier` come from the stream configuration and are filled in even when `status` is not `OK`.
+
+**Body layout.** For `OK`, the body is the frame's plane data as the camera wrote it: `height` rows of `stride` bytes each. `bytesused` is normally `stride × height`. A client finds row `r` at byte `r × stride`, and takes the meaningful bytes of each row from the pixel format, not from `stride`.
+
+For the current sensor mode the expected values are `pixel_format` `"RG12"` (`0x32314752`, 12-bit Bayer RGGB) and `format_modifier` `0x0A00000000000001` (MIPI CSI-2 packed: two pixels in three bytes). A client must check both and report a format it can't unpack instead of guessing. *These two values are to be confirmed on the Pi in stage S5.*
+
+### 6.2 `DataAck`: 4 bytes
+
+| Offset | Size | Type | Field | Value |
+|---|---|---|---|---|
+| 0 | 4 | `uint32` | `magic` | `ACK_MAGIC` |
+
+Python: `"<I"`. C++: `static_assert(sizeof(DataAck) == 4)`.
+
+It has no ID: it always means "the frame you have just finished sending me". It is the only thing the data client sends after `Hello`. The server reads it into a 4-byte accumulating buffer, since it may arrive split across reads.
+
+### 6.3 Server state table
+
+One data connection at a time, after a successful handshake.
+
+| State | What causes the change | Server does | Next state |
+|---|---|---|---|
+| `IDLE` (nothing in flight) | the oldest held frame is ready | sends its header, with `attempt` set | `SENDING` |
+| `SENDING` | the whole body has been written (or `bytesused` is 0) | — | `AWAIT_ACK` |
+| `SENDING` | any bytes arrive from the client | protocol error | connection ends |
+| `AWAIT_ACK` | a complete, valid `DataAck` | releases the frame, sends `FRAME_DELIVERED`, returns the buffer to the camera | `IDLE` |
+| `AWAIT_ACK` | 4 bytes that aren't `ACK_MAGIC` | protocol error | connection ends |
+| `IDLE` | any bytes arrive from the client | protocol error | connection ends |
+| any | the connection ends for any reason (§3.4) | a frame in `SENDING` or `AWAIT_ACK` goes back to waiting, unchanged, at the front of the queue | — |
+
+- Frames are sent in capture order, one at a time. A frame is resent after a new data client connects, from its header, with `attempt` one higher and the same `image_id`.
+- There is no acknowledgement timeout. A connected client that is slow to acknowledge holds the frame, and that is how a client pushes back. TCP keepalive and the 5 s send timeout catch dead links.
+- A failed frame (`status` not `OK`) is sent as a header with no body and acknowledged like any other frame.
+
+### 6.4 Data client rules
+
+1. Read the 71-byte header and check `magic`. If it's wrong, the stream is out of sync: close and reconnect.
+2. If `bytesused > MAX_FRAME_BYTES`, it's a protocol error: close and reconnect.
+3. Read exactly `bytesused` bytes of body. If the connection fails before then, discard the partial frame; it will be sent again from its start.
+4. Once the whole frame is in memory the client owns, send **exactly one** `DataAck`. Do this for every frame received, including duplicates and failed frames, and send no other acknowledgements.
+5. If `image_id` has already been received, this is a resend whose earlier acknowledgement was lost: acknowledge it and discard the copy.
+6. Keep frames you didn't ask for, such as ones captured before the client restarted.
+7. Turn on `TCP_NODELAY`, so acknowledgements go out at once.
+
+## 7. Socket options
+
+| Option | Server | Client |
+|---|---|---|
+| `SO_KEEPALIVE`: idle 5 s, interval 2 s, count 3 | all accepted sockets | all sockets |
+| `TCP_NODELAY` | control, message | control, data |
+| `SO_SNDTIMEO` 5 s | all accepted sockets | — |
+| `SO_REUSEADDR` | listening sockets | — |
+
+## 8. Test vectors
+
+Every vector is in hex, byte order as sent. Both the server tests and the API tests encode these values and compare against the bytes, and decode the bytes and compare against the values.
+
+Shared values: `client_id = 0x0123456789ABCDEF`, `image_id = 0x1122334455667788`.
+
+**`Hello`, data role** (`magic`, `version` 1, `role` 2, `client_id`):
+```
+52 43 41 4d 01 00 02 ef cd ab 89 67 45 23 01
+```
+
+**`Hello`, control role** (`role` 0, otherwise the same):
+```
+52 43 41 4d 01 00 00 ef cd ab 89 67 45 23 01
+```
+
+**`STATUS`** (`request_id` 10, `length` 0):
+```
+00 0a 00 00 00 00 00 00 00
+```
+
+**`CAPTURE`** (`request_id` 7, `length` 8, `image_id`):
+```
+01 07 00 00 00 08 00 00 00 88 77 66 55 44 33 22 11
+```
+
+**`SET_EXPOSURE`** (`request_id` 8, `length` 8, 10000 µs):
+```
+02 08 00 00 00 08 00 00 00 10 27 00 00 00 00 00 00
+```
+
+**`SET_GAIN`** (`request_id` 9, `length` 4, gain 2.0):
+```
+03 09 00 00 00 04 00 00 00 00 00 00 40
+```
+
+**`MessageHeader` + text, a command reply** (`client_id`, `request_id` 7, `image_id`, `OK`, `NONE`, text `"Capture requested"`, 17 bytes):
+```
+ef cd ab 89 67 45 23 01 07 00 00 00 88 77 66 55
+44 33 22 11 00 00 11 00 00 00 43 61 70 74 75 72
+65 20 72 65 71 75 65 73 74 65 64
+```
+
+**`MessageHeader`, an unprompted event** (`client_id` 0, `request_id` 0, `image_id`, `INFO`, `FRAME_DELIVERED`, no text):
+```
+00 00 00 00 00 00 00 00 00 00 00 00 88 77 66 55
+44 33 22 11 02 02 00 00 00 00
+```
+
+**`ImageDataHeader`** (`image_id`, `OK`, `attempt` 1, `timestamp` 1734700000123456789, `bytesused` 18580480, `frame_duration` 33333, `exposure` 10000, `analogue_gain` 2.0, `width` 4056, `height` 3040, `stride` 6112, `pixel_format` `0x32314752`, `format_modifier` `0x0A00000000000001`):
+```
+52 49 4d 47 88 77 66 55 44 33 22 11 00 01 00 15
+8d 3a 93 75 e4 12 18 00 84 1b 01 35 82 00 00 00
+00 00 00 10 27 00 00 00 00 00 00 00 00 00 40 d8
+0f 00 00 e0 0b 00 00 e0 17 00 00 52 47 31 32 01
+00 00 00 00 00 00 0a
+```
+
+**`DataAck`**:
+```
+52 41 43 4b
+```
+
+## 9. Example sessions
+
+**Capture, with the control and data clients on different machines:**
+
+```
+data client  → data:    Hello(role=2)
+data:        → data client:  Hello(role=2)
+ctrl client  → control: Hello(role=0, id=C)
+control:     → ctrl client:  Hello(role=0, id=C)
+ctrl client  → message: Hello(role=1, id=C)
+message:     → ctrl client:  Hello(role=1, id=C)
+
+ctrl client  → control: CAPTURE(request_id=1, image_id=X)
+message:     → ctrl client:  OK   req=1 image=X  "Capture requested"
+message:     → ctrl client:  INFO image=X FRAME_CAPTURED
+data:        → data client:  ImageDataHeader(X, attempt=0) + body
+data client  → data:    DataAck
+message:     → ctrl client:  INFO image=X FRAME_DELIVERED
+```
+
+**The data connection drops partway through a frame:**
+
+```
+data:        → data client:  ImageDataHeader(X, attempt=0) + part of the body
+             (connection lost; the client discards the partial frame)
+data client  → data:    Hello(role=2)             (reconnect)
+data:        → data client:  Hello(role=2)
+data:        → data client:  ImageDataHeader(X, attempt=1) + body
+data client  → data:    DataAck
+```
+
+**The acknowledgement is lost:**
+
+```
+data:        → data client:  ImageDataHeader(X, attempt=0) + body
+data client  → data:    DataAck                   (lost with the connection)
+             (reconnect)
+data:        → data client:  ImageDataHeader(X, attempt=1) + body
+data client  → data:    DataAck                   (X already received: copy discarded)
+```
+
+## 10. Differences from improvements.md §3.4
+
+- **`MessageHeader` has an `event` field** (§2, §5), so clients can follow a frame's progress and the camera's state without parsing text. The header is 26 bytes, not 25.
+- **`FRAME_FAILED` has status `ERROR`,** not `INFO`, because it is a camera error that principle 14 says to report.
+- **`ImageDataHeader` has a `format_modifier` field.** libcamera describes the sensor's packed raw format as a fourcc *plus* a modifier, and without it a client can't tell packed from unpacked data. The header is 71 bytes.
+- **Fields are named in `snake_case`** (`frame_duration`, `analogue_gain`) on both sides.
+- **Newest client wins only after a valid handshake** (§3.3), so a failed or stray connection can't knock off a working client.
+- **`STATUS` text has a fixed `key: value` format** (§4.5).
+- **`request_id` 0 and `image_id` 0 are reserved** to mean "none", so `CAPTURE` refuses `image_id` 0.
+- **Fixed limits and timeouts** are given values: `MAX_CONTROL_PAYLOAD`, `MAX_MESSAGE_TEXT`, `MESSAGE_BACKLOG`, `HANDSHAKE_TIMEOUT`, `MAX_FRAME_BYTES`.
