@@ -6,30 +6,31 @@ The design principles in [server_design.md](server_design.md) apply to every sta
 
 ## 1. Stage overview
 
+The stages run one at a time, in this order. Each one starts only when the one before it is done.
+
 ```
-                 ┌─► S1 ─► S2 ─► S3 ─► S4 ─► S5 ─┐
-  S0 ─► P ───────┤                               ├─► I
-                 └─► A1 ─► A2 ───────────────────┘
+P ─► A1 ─► S0 ─► S1 ─► S2 ─► S3 ─► S4 ─► S5 ─► I ─► A2
 ```
 
-| Stage | Name | From | Needs | Can run alongside |
+| # | Stage | Name | From | Needs |
 |---|---|---|---|---|
-| S0 | Server groundwork: PC builds and a test binary | — | — | P |
-| P | Write the v1 protocol specification | improvements §3.4 | — | S0 |
-| S1 | Stop the crashes | improvements §5 step 1 | S0 | A1, A2 |
-| S2 | Connection lifecycle | improvements §5 step 2 | S1 | A1, A2 |
-| S3 | Request pool, hold and resend | improvements §5 step 3 | S2 | A1, A2 |
-| S4 | Camera resilience + simulated camera | improvements §5 step 6 | S3 | A1, A2 |
-| S5 | Server speaks v1 | improvements §5 step 4 | S4, P | A1, A2 |
-| A1 | Core client API (v1) | client_plan §5 phase 1 | P | S1–S5 |
-| A2 | Qt adapter | client_plan §5 phase 2 | A1 | S1–S5 |
-| I | Integration: real server + API | improvements §6 | S5, A1 | — |
+| 1 | P | Write the v1 protocol specification | improvements §3.4 | — |
+| 2 | A1 | Core client API (v1) | client_plan §5 phase 1 | P |
+| 3 | S0 | Server groundwork: PC builds and a test binary | — | — |
+| 4 | S1 | Stop the crashes | improvements §5 step 1 | S0 |
+| 5 | S2 | Connection lifecycle | improvements §5 step 2 | S1 |
+| 6 | S3 | Request pool, hold and resend | improvements §5 step 3 | S2 |
+| 7 | S4 | Camera resilience + simulated camera | improvements §5 step 6 | S3 |
+| 8 | S5 | Server speaks v1 | improvements §5 step 4 | S4, P, A1 |
+| 9 | I | Integration: real server + API | improvements §6 | S5, A1 |
+| 10 | A2 | Qt adapter | client_plan §5 phase 2 | A1 |
 
-There are two tracks:
-- **Server track (S):** strictly one stage after another, because every stage changes `server/main.cpp` and `server/servers.h`.
-- **API track (A):** only touches `client_api/`, so it never conflicts with the server track.
-
-**P** comes first because the API only speaks v1. Writing the protocol down once, before either side implements it, lets both tracks build to the same specification.
+Why this order:
+- **P, then A1, first.** The protocol is written down, then implemented once in Python against a fake server. Mistakes in protocol.md show up there, where they are cheap to fix, before any C++ is written to it. Fix protocol.md during A1 if needed; after A1 it is treated as final.
+- **S0–S4 next, one after another.** Each changes `server/main.cpp` and `server/servers.h`, and each builds on the one before. They keep today's protocol, so `client/` keeps working for the Pi checks until S5.
+- **S5 after A1,** so the finished API is there to test the v1 server against `server_sim`, alongside the raw-socket tests for errors the API would never produce.
+- **I** tests the real server and the API together, on the PC and then on the Pi.
+- **A2 last.** Nothing else depends on the Qt adapter.
 
 **Backlog**, not scheduled: a startup option for the buffer count (improvements §5 step 7), and multiple control clients (improvements §7).
 
@@ -89,16 +90,16 @@ Updated at the end of each stage.
 
 | Stage | Status | Pi check | Handoff notes |
 |---|---|---|---|
-| S0 | not started | | |
 | P | not started | n/a | |
+| A1 | not started | n/a | |
+| S0 | not started | | |
 | S1 | not started | | |
 | S2 | not started | | |
 | S3 | not started | | |
 | S4 | not started | | |
 | S5 | not started | | |
-| A1 | not started | n/a | |
-| A2 | not started | n/a | |
 | I | not started | | |
+| A2 | not started | n/a | |
 
 ---
 
@@ -110,6 +111,43 @@ Each stage lists:
 - **Tasks:** what to do.
 - **Acceptance:** the automated checks on the PC.
 - **Pi check:** the manual checks the user runs on the Pi.
+
+### P: Write the v1 protocol specification
+
+This is a document-only stage. A1 and S5 both implement from what it produces.
+
+- **Read:** improvements §3.2–3.5 (all the v1 parts), client_plan §4.
+- **Touch:** new `docs/protocol.md`.
+- **Tasks:** write protocol.md, the byte-exact v1 specification:
+  - **Every struct with byte offsets and sizes**, plus the matching Python `struct` format string and the C++ `sizeof` value: `Hello`, `ControlHeader` and the payload for each command type, `MessageHeader`, `ImageDataHeader`, `DataAck`.
+  - **Constants:** magic numbers as bytes and as little-endian `uint32` values; enum values (roles, command types, message status, frame status); the protocol version.
+  - **Connection sequences on each socket:** handshake, the normal exchange, and what ends a connection (improvements §3.2).
+  - **The data socket as a state table:** what the server sends, what the client must answer, and what counts as a protocol error.
+  - **Limits:** maximum control payload, message length and message backlog.
+  - **Test vectors:** at least one hex dump per struct, which the server and API tests both check against.
+- **Acceptance:** the user reviews and approves protocol.md. Nothing to build.
+
+### A1: Core client API
+
+- **Read:** client_plan.md (all), protocol.md, improvements §4.
+- **Touch:** `client_api/`, and `docs/protocol.md` only to correct mistakes found while implementing it. Each correction is listed in the handoff notes.
+- **Tasks:** client_plan §5 phase 1:
+  - **Modules:** `protocol.py`, `transport.py`, `events.py`, `frame.py` (geometry from the header, correct stride), `control.py`, `data.py`, `camera.py`, `__init__.py`.
+  - **`tests/fake_server.py`:** speaks v1 as protocol.md specifies, including hold-until-acked and resend. It can be told to drop a connection partway through a frame, send a frame twice, report a failed frame, or reject a capture.
+- **Acceptance:** `python -m unittest discover -s client_api/tests -t .` passes, covering:
+  - the protocol.md test vectors, both encoding and decoding;
+  - frame unpacking, including a row width that's a multiple of 32 bytes;
+  - the handshake, including a wrong version being rejected;
+  - command replies matched by `request_id`, and `CommandError` on an ERROR reply;
+  - `CaptureHandle.state` following the INFO messages;
+  - frames received through `on_frame` and through `wait_for_frame`, in order;
+  - each acknowledgement sent only after the frame is on the queue;
+  - a duplicate frame acknowledged and skipped;
+  - a drop partway through a frame, then a reconnect: the frame is received exactly once;
+  - a full queue stops reading and acknowledging, and nothing is lost when it drains;
+  - the dispatcher survives a listener that raises;
+  - no thread left running after `close()`;
+  - the loss test against the fake server: 1000 captures with random drops, every cookie received exactly once.
 
 ### S0: Server groundwork
 
@@ -123,21 +161,6 @@ The goal is to make the later server stages checkable on the PC, without changin
   3. **`server_tests` target:** links only `servers.h` and `rc_utils.cpp`, with no libcamera. It holds a minimal test runner: a `main()` with simple check macros and a non-zero exit on failure, so no new library is needed. Its first tests: `ControlServer` decodes each of the four commands, and `MessageServer` delivers a string. Tests listen on ephemeral ports and connect to themselves over loopback.
 - **Acceptance:** `server_compile_check` and `server_tests` build in WSL, and `server_tests` passes.
 - **Pi check:** the server builds and runs as before, and `client/simple_gui.py` can still connect, capture and show an image.
-
-### P: Write the v1 protocol specification
-
-This is a document-only stage. Both S5 and A1 implement from what it produces.
-
-- **Read:** improvements §3.2–3.5 (all the v1 parts), client_plan §4.
-- **Touch:** new `docs/protocol.md`.
-- **Tasks:** write protocol.md, the byte-exact v1 specification:
-  - **Every struct with byte offsets and sizes**, plus the matching Python `struct` format string and the C++ `sizeof` value: `Hello`, `ControlHeader` and the payload for each command type, `MessageHeader`, `ImageDataHeader`, `DataAck`.
-  - **Constants:** magic numbers as bytes and as little-endian `uint32` values; enum values (roles, command types, message status, frame status); the protocol version.
-  - **Connection sequences on each socket:** handshake, the normal exchange, and what ends a connection (improvements §3.2).
-  - **The data socket as a state table:** what the server sends, what the client must answer, and what counts as a protocol error.
-  - **Limits:** maximum control payload, message length and message backlog.
-  - **Test vectors:** at least one hex dump per struct, which the server and API tests both check against.
-- **Acceptance:** the user reviews and approves protocol.md. Nothing to build.
 
 ### S1: Stop the crashes
 
@@ -228,7 +251,7 @@ This is a document-only stage. Both S5 and A1 implement from what it produces.
 
 ### S5: Server speaks v1
 
-- **Read:** protocol.md (this is the specification; improvements §3.4 is only background), improvements §5 step 4.
+- **Read:** protocol.md (this is the specification; improvements §3.4 is only background), improvements §5 step 4, the A1 handoff notes, and the public API in `client_api/`.
 - **Touch:** `server/` only.
 - **Tasks:** implement protocol.md on the server:
   - the handshake on all ports;
@@ -242,38 +265,10 @@ This is a document-only stage. Both S5 and A1 implement from what it produces.
   The old protocol is dropped.
 - **Acceptance:**
   - `server_tests` check the test vectors in protocol.md.
-  - `server/tests/test_sim.py` is moved to v1 and still passes.
+  - `server/tests/test_sim.py` is moved to v1 and still passes. It speaks raw sockets, so it can send things the API never would.
+  - A short smoke test, `server/tests/test_sim_api.py`, uses `client_api` against `server_sim`: connect both clients, capture 10 frames, receive all 10. If this fails because protocol.md is wrong or ambiguous, stop and report it rather than changing `client_api/` or protocol.md.
   - New sim tests: an ack before the frame is complete is a protocol error; an extra ack is a protocol error; a wrong version is rejected; two control frames in one `send()`, and one frame sent byte by byte, are both handled.
 - **Pi check:** postponed to stage I. From this stage on, the `client/` programs no longer work with the server.
-
-### A1: Core client API
-
-- **Read:** client_plan.md (all), protocol.md, improvements §4.
-- **Touch:** `client_api/` only.
-- **Tasks:** client_plan §5 phase 1:
-  - **Modules:** `protocol.py`, `transport.py`, `events.py`, `frame.py` (geometry from the header, correct stride), `control.py`, `data.py`, `camera.py`, `__init__.py`.
-  - **`tests/fake_server.py`:** speaks v1 as protocol.md specifies, including hold-until-acked and resend. It can be told to drop a connection partway through a frame, send a frame twice, report a failed frame, or reject a capture.
-- **Acceptance:** `python -m unittest discover -s client_api/tests -t .` passes, covering:
-  - the protocol.md test vectors, both encoding and decoding;
-  - frame unpacking, including a row width that's a multiple of 32 bytes;
-  - the handshake, including a wrong version being rejected;
-  - command replies matched by `request_id`, and `CommandError` on an ERROR reply;
-  - `CaptureHandle.state` following the INFO messages;
-  - frames received through `on_frame` and through `wait_for_frame`, in order;
-  - each acknowledgement sent only after the frame is on the queue;
-  - a duplicate frame acknowledged and skipped;
-  - a drop partway through a frame, then a reconnect: the frame is received exactly once;
-  - a full queue stops reading and acknowledging, and nothing is lost when it drains;
-  - the dispatcher survives a listener that raises;
-  - no thread left running after `close()`;
-  - the loss test against the fake server: 1000 captures with random drops, every cookie received exactly once.
-
-### A2: Qt adapter
-
-- **Read:** client_plan §2 and §4 (Events).
-- **Touch:** `client_api/qt.py`, `client_api/tests/test_qt.py`.
-- **Tasks:** a `QObject` that relays the API's events as Qt signals, so that handlers run on the GUI thread.
-- **Acceptance:** `test_qt.py`, run with `QT_QPA_PLATFORM=offscreen` against the fake server: a frame and a message arrive as signals on the GUI thread. If PySide6 isn't installed, the test is skipped and the skip is reported.
 
 ### I: Integration
 
@@ -288,6 +283,13 @@ This is a document-only stage. Both S5 and A1 implement from what it produces.
   2. Turn the network off for 30 s during a burst of captures.
   3. A data client on a second machine takes over the data port.
   4. Ctrl-C with frames outstanding: the server drains, then exits.
+
+### A2: Qt adapter
+
+- **Read:** client_plan §2 and §4 (Events).
+- **Touch:** `client_api/qt.py`, `client_api/tests/test_qt.py`.
+- **Tasks:** a `QObject` that relays the API's events as Qt signals, so that handlers run on the GUI thread.
+- **Acceptance:** `test_qt.py`, run with `QT_QPA_PLATFORM=offscreen` against the fake server: a frame and a message arrive as signals on the GUI thread. If PySide6 isn't installed, the test is skipped and the skip is reported.
 
 ---
 
