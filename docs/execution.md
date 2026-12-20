@@ -1,0 +1,317 @@
+# Execution Plan
+
+How to carry out [improvements.md](improvements.md) (server) and [client_plan.md](client_plan.md) (new client API) as a series of small stages. Each stage can be given to an implementing agent or developer on its own, finished and checked before the next stage that depends on it starts.
+
+The design principles in [server_design.md](server_design.md) apply to every stage.
+
+## 1. Stage overview
+
+```
+                 ┌─► S1 ─► S2 ─► S3 ─► S4 ─► S5 ─┐
+  S0 ─► P ───────┤                               ├─► I
+                 └─► A1 ─► A2 ───────────────────┘
+```
+
+| Stage | Name | From | Needs | Can run alongside |
+|---|---|---|---|---|
+| S0 | Server groundwork: PC builds and a test binary | — | — | P |
+| P | Write the v1 protocol specification | improvements §3.4 | — | S0 |
+| S1 | Stop the crashes | improvements §5 step 1 | S0 | A1, A2 |
+| S2 | Connection lifecycle | improvements §5 step 2 | S1 | A1, A2 |
+| S3 | Request pool, hold and resend | improvements §5 step 3 | S2 | A1, A2 |
+| S4 | Camera resilience + simulated camera | improvements §5 step 6 | S3 | A1, A2 |
+| S5 | Server speaks v1 | improvements §5 step 4 | S4, P | A1, A2 |
+| A1 | Core client API (v1) | client_plan §5 phase 1 | P | S1–S5 |
+| A2 | Qt adapter | client_plan §5 phase 2 | A1 | S1–S5 |
+| I | Integration: real server + API | improvements §6 | S5, A1 | — |
+
+There are two tracks:
+- **Server track (S):** strictly one stage after another, because every stage changes `server/main.cpp` and `server/servers.h`.
+- **API track (A):** only touches `client_api/`, so it never conflicts with the server track.
+
+**P** comes first because the API only speaks v1. Writing the protocol down once, before either side implements it, lets both tracks build to the same specification.
+
+**Backlog**, not scheduled: a startup option for the buffer count (improvements §5 step 7), and multiple control clients (improvements §7).
+
+## 2. Rules for every stage
+
+- **Only write the code the stage asks for.** Don't add packaging or configuration files (`pyproject.toml`, `setup.py`, `requirements.txt`), READMEs, deployment or service files, CI setup, or example programs, unless the stage lists them.
+- **Don't run any git commands.** No branches, commits, tags, stashes or resets. The user handles version control.
+- **Never modify `client/`.** It stops working with the server at S5, and that's accepted.
+- **Only change the files and folders in the stage's "Touch" line.** Anything else found along the way goes into the stage's handoff notes in §5, not into code.
+- **Don't change the wire format before S5.** Stages S1–S4 keep today's protocol.
+- **Server:** C++20 and POSIX only, with no new libraries (principle 13).
+- **API:** the standard library and numpy only. PySide6 is allowed in `client_api/qt.py` and its test, and nowhere else. Tests use the standard library's `unittest`.
+
+**Definition of done**, for every stage:
+1. Every automated check in the stage's **Acceptance** list passes on the PC. If a check can't run in the environment, say so; never report it as passed.
+2. Server stages: the user has run the **Pi check** and it passed.
+3. [protocol.md](protocol.md) is updated if anything on the wire changed.
+4. The stage's row in §5 is updated: its status, plus handoff notes on anything unfinished, unexpected or left for later.
+
+## 3. Environments
+
+| Where | What can run there | Who uses it |
+|---|---|---|
+| PC, WSL | Server **compile check**: all sources compiled against the libcamera headers in `/mnt/d/git_stuff/libcamera`, with no linking. From S0: the libcamera-free test binary `server_tests`. From S4: the simulated server `server_sim` | Implementing agent |
+| PC, Windows | Python with numpy (and PySide6 for the Qt test), running the `client_api` tests | Implementing agent |
+| Raspberry Pi | Full server build and run with the real camera | **User only** |
+
+Commands, once S0 has set them up:
+
+```bash
+# Server, in WSL, from the repository root
+cmake -S server -B server/build-wsl -DCMAKE_BUILD_TYPE=Release
+cmake --build server/build-wsl --target server_compile_check server_tests
+./server/build-wsl/server_tests
+cmake --build server/build-wsl --target server_sim      # from S4
+
+# API, from the repository root
+python -m unittest discover -s client_api/tests -t .
+```
+
+**If the WSL build fails for reasons outside the stage's code** (missing or mismatched libcamera headers, compiler version, CMake setup), stop and report the error in full. Don't change the header paths, install anything, or work around it. The user decides what to do.
+
+**Pi check (user).** Build and run the stage's server code on the Pi the usual way, work through the stage's **Pi check** list, and record the result in §5.
+
+## 4. Decisions made
+
+| # | Decision |
+|---|---|
+| D1 | The user runs the server on the Pi. The stages add no deployment, service or startup files. |
+| D2 | No git operations of any kind. `client/` may stop working once the server speaks v1. The server supports v1 only from S5. |
+| D3 | The API lives in `client_api/` and uses threads. Code only: no package metadata, and no stated minimum Python version. |
+| D4 | The API only has to work with the v1 server. |
+
+## 5. Status
+
+Updated at the end of each stage.
+
+| Stage | Status | Pi check | Handoff notes |
+|---|---|---|---|
+| S0 | not started | | |
+| P | not started | n/a | |
+| S1 | not started | | |
+| S2 | not started | | |
+| S3 | not started | | |
+| S4 | not started | | |
+| S5 | not started | | |
+| A1 | not started | n/a | |
+| A2 | not started | n/a | |
+| I | not started | | |
+
+---
+
+## 6. Stages
+
+Each stage lists:
+- **Read:** the documents and sections to read first.
+- **Touch:** the files and folders it may change.
+- **Tasks:** what to do.
+- **Acceptance:** the automated checks on the PC.
+- **Pi check:** the manual checks the user runs on the Pi.
+
+### S0: Server groundwork
+
+The goal is to make the later server stages checkable on the PC, without changing any behaviour.
+
+- **Read:** server_design.md (all); improvements.md §1; `server/CMakeLists.txt`, `server/main.cpp`, `server/servers.h`.
+- **Touch:** `server/CMakeLists.txt`, `server/servers.h`, `server/main.cpp` (moving code only), new `server/tests/`.
+- **Tasks:**
+  1. **`server_compile_check` target:** an object library that compiles `main.cpp` and `rc_utils.cpp` without linking. It works with the WSL fallback headers as well as on the Pi. The existing `server` target is unchanged.
+  2. **Move the libcamera-free classes into `servers.h`.** `SendServer<T>` and `MessageServer` move out of `main.cpp` unchanged. `DataServer` stays where it is, because it uses libcamera.
+  3. **`server_tests` target:** links only `servers.h` and `rc_utils.cpp`, with no libcamera. It holds a minimal test runner: a `main()` with simple check macros and a non-zero exit on failure, so no new library is needed. Its first tests: `ControlServer` decodes each of the four commands, and `MessageServer` delivers a string. Tests listen on ephemeral ports and connect to themselves over loopback.
+- **Acceptance:** `server_compile_check` and `server_tests` build in WSL, and `server_tests` passes.
+- **Pi check:** the server builds and runs as before, and `client/simple_gui.py` can still connect, capture and show an image.
+
+### P: Write the v1 protocol specification
+
+This is a document-only stage. Both S5 and A1 implement from what it produces.
+
+- **Read:** improvements §3.2–3.5 (all the v1 parts), client_plan §4.
+- **Touch:** new `docs/protocol.md`.
+- **Tasks:** write protocol.md, the byte-exact v1 specification:
+  - **Every struct with byte offsets and sizes**, plus the matching Python `struct` format string and the C++ `sizeof` value: `Hello`, `ControlHeader` and the payload for each command type, `MessageHeader`, `ImageDataHeader`, `DataAck`.
+  - **Constants:** magic numbers as bytes and as little-endian `uint32` values; enum values (roles, command types, message status, frame status); the protocol version.
+  - **Connection sequences on each socket:** handshake, the normal exchange, and what ends a connection (improvements §3.2).
+  - **The data socket as a state table:** what the server sends, what the client must answer, and what counts as a protocol error.
+  - **Limits:** maximum control payload, message length and message backlog.
+  - **Test vectors:** at least one hex dump per struct, which the server and API tests both check against.
+- **Acceptance:** the user reviews and approves protocol.md. Nothing to build.
+
+### S1: Stop the crashes
+
+- **Read:** improvements §1 (principle 14), §3.1, §3.5 ("No exception escapes a thread"), §5 step 1.
+- **Touch:** `server/main.cpp`, `server/servers.h`, `server/rc_utils.*`, `server/tests/`.
+- **Tasks:**
+  1. **SIGPIPE:** `signal(SIGPIPE, SIG_IGN)` in `main()`, plus `MSG_NOSIGNAL` in `write_all*`, which means using `send` instead of `write`.
+  2. **`SO_REUSEADDR`** on every listening socket.
+  3. **Retry `bind`/`listen`:** retry every 2 s with a log line, instead of the thread returning.
+  4. **Block signals before any thread starts.** Block `SIGINT` and `SIGTERM` before `Main` is constructed, so every thread inherits the mask, and `sigwait` on both. Today `SIGINT` is blocked only after the threads have started.
+  5. **Shutdown order:** `~Main` calls `camera->stop()` *before* deleting the servers.
+  6. **Catch everything in every thread loop and callback.** `try`/`catch (...)` around each server thread's body, which logs, waits briefly and restarts the loop. Also around each `ControlServer` callback, where a failure becomes an error reply, and around `requestCallback`.
+  7. **Fix the virtual call in the destructor.** Make `TCPServer`'s destructor virtual, and stop it calling a virtual `stop()`. Each class that has its own `stop()` calls it from its own destructor.
+- **Acceptance:** builds in WSL. New `server_tests`:
+  - a client disconnects while `MessageServer` is writing, and the process survives;
+  - two servers are started on the same port one after the other, and the second binds;
+  - a `ControlServer` callback throws, and the client gets an error reply.
+- **Pi check:**
+  1. Kill the message client mid-session, then reconnect. The server is still running. (The reconnect itself may still fail until S2; it must not crash.)
+  2. Restart the server straight after stopping it. It binds, perhaps after a retry.
+  3. `kill -TERM <pid>` and Ctrl-C both give a clean shutdown, and the next run starts normally.
+
+### S2: Connection lifecycle
+
+- **Read:** improvements §3.1 (keepalive, send timeout, `TCP_NODELAY`), §3.2 (all).
+- **Touch:** `server/servers.h`, `server/main.cpp` (`DataServer`'s send loop only), `server/rc_utils.*`, `server/tests/`.
+- **Tasks:**
+  1. **Socket options** on each accepted socket: keepalive (5/2/3), `SO_SNDTIMEO` 5 s, and `TCP_NODELAY` on the control and message sockets.
+  2. **`SendServer` waits with `poll`:** a single `poll` on the client fd plus an `eventfd`, replacing the condition variable. The queue is locked for both push and take.
+  3. **Write errors end the connection,** and the server goes back to waiting for a client. They are never swallowed.
+  4. **On the message port, readable means closed.** For now `DataServer` treats it the same way; acknowledgements arrive in S5.
+  5. **Newest client wins.** `poll` also watches the listening fd, and a new client replaces the old one. This lives in `TCPServer` as a helper that `mainLoop`s use.
+  6. **Thread-safe connection state.** `connected_` and `client_fd_` become atomic. Only the worker thread touches its fd. `errorMessageCallback_` is removed.
+  7. **Data sent in chunks:** `DataServer` writes about 1 MB at a time and runs `poll` between chunks.
+- **Acceptance:** builds in WSL. New `server_tests` for each of the following:
+  - a client closes, and the server accepts the next client;
+  - a second client replaces the first;
+  - a client that stops reading is dropped after the send timeout, and the worker thread is not stuck;
+  - `stop()` returns within 1 s with no client connected;
+  - messages pushed from several threads are all delivered.
+- **Pi check:**
+  1. Disconnect and reconnect each of the three `client/` sockets. Each port takes a new client.
+  2. Kill the `client/` GUI while a frame is being sent, restart it, and capture again. It works.
+  3. Turn the client machine's network off for 30 s, then back on. The server logs the disconnects within about 15 s, and the client can reconnect.
+
+### S3: Request pool, hold and resend
+
+- **Read:** improvements §1 (principle 1 and the framebuffer constraint), §3.3 (all), §5 step 3.
+- **Touch:** `server/main.cpp`, `server/servers.h`, new `server/pending_frames.h` (or similar), `server/tests/`.
+- **Tasks:**
+  1. **Keep the frame bookkeeping free of libcamera** (principle 7). Put it in a class such as `PendingFrames<Handle>`. It owns the FIFO of `{handle, image_id, state}` and the free list, under one mutex, and has the operations from the table in improvements §3.3: take a free handle, mark ready, front to in flight, release the front, reset in flight on disconnect. `Main` uses `libcamera::Request*` as the handle; the tests use plain ints.
+  2. **A pool of requests, created once.** In `Main`, one `Request` per framebuffer at startup, reused with `reuse(ReuseBuffers)`. Each frame's `image_id` is stored in the pending list, not in the request's cookie. `bufferIndex` and `bufferIndexMutex` are removed.
+  3. **Send one frame at a time.** `DataServer` sends the front frame when it's `Ready` and a client is connected. "Delivered" means **fully written** until S5. On disconnect, the in-flight frame goes back to `Ready` and is resent from its header.
+  4. **Captures allowed with no data client connected,** with the reply text from improvements §3.3. Captures are refused when the pool is empty.
+  5. **`STATUS` reports:** capturing / ready / in flight / free counts, and whether a data client is connected.
+  6. **Draining shutdown:** the first signal stops captures and waits for the pending list to empty. A second signal forces the exit and logs the IDs of frames not delivered.
+  7. **Report cancelled or failed frames** as a text message. Their request still goes back to the pool.
+- **Acceptance:** builds in WSL. `server_tests` for `PendingFrames`:
+  - frames come out in FIFO order;
+  - refused when full;
+  - in flight goes back to ready on disconnect;
+  - release returns the handle to the free list;
+  - no handle is ever lost or duplicated over 10,000 random operations.
+- **Pi check:**
+  1. Capture 3 frames with the data client disconnected, then connect it. All 3 arrive, in order.
+  2. Kill the data client partway through a frame, then reconnect. That frame arrives again, complete.
+  3. Capture until refused. The refusal message appears, and after reconnecting everything arrives and `STATUS` shows the pool full again.
+  4. 200 captures in a row, with no leak: `STATUS` returns to all buffers free.
+
+### S4: Camera resilience and simulated camera
+
+- **Read:** improvements §3.5 (all), §5 step 6, server_design principle 7.
+- **Touch:** `server/main.cpp`, new `server/camera_backend.h`, `server/libcamera_backend.*`, `server/sim_backend.*`, `server/CMakeLists.txt`, `server/tests/`.
+- **Tasks:**
+  1. **A narrow camera interface.** Put `Main`'s camera access behind an interface: open, configure, a fixed set of buffers with their planes, queue, a completion callback, a disconnect callback, stop, release. `LibcameraBackend` implements it using today's code. **`SimBackend`** produces synthetic frames (a known pattern that includes the `image_id`, after the exposure time) and can be told to fail at open, fail a frame, or disconnect, through command-line options.
+  2. **`server_sim` target:** the real server with `SimBackend`. It builds and runs in WSL, so the whole server can be tested on the PC from now on.
+  3. **Network first.** The network servers start before the camera. If the camera can't be opened, the server goes to the "no camera" state, retries every few seconds, and refuses captures with the reason.
+  4. **Every libcamera call checked,** and each failure pushed straight away as text on the message socket. A repeated identical failure is pushed only once.
+  5. **`disconnected` handled:** pending requests come back cancelled; frames already `Ready` are still delivered; the camera is released only after that.
+  6. **No unchecked calls.** Remove unchecked `.value()` and `.at()` on paths a client or the camera can reach.
+- **Acceptance:**
+  - `server_compile_check`, `server_tests` and `server_sim` build in WSL.
+  - A Python test, `server/tests/test_sim.py` (standard library only, protocol as of S3), runs against `server_sim`: start with "no camera", then the camera appears; a frame failure; a disconnect mid-run; captures refused with a reason; errors pushed without any `STATUS` sent.
+  - `server_sim` survives one minute of random bytes on all three ports.
+- **Pi check:**
+  1. Start the server with the camera ribbon disconnected. It runs and the error appears on the message socket. Then power down, attach the camera and restart: it works normally. (Hot-plugging the ribbon isn't supported by the hardware. This check only confirms the server stays up when no camera is found.)
+  2. A normal capture session with `client/` works exactly as after S3.
+
+### S5: Server speaks v1
+
+- **Read:** protocol.md (this is the specification; improvements §3.4 is only background), improvements §5 step 4.
+- **Touch:** `server/` only.
+- **Tasks:** implement protocol.md on the server:
+  - the handshake on all ports;
+  - framed control messages with an accumulating read buffer and length limits;
+  - framed messages with the bounded backlog;
+  - INFO progress messages for each frame;
+  - the v1 data header, filled from the request (including gain and geometry from the stream configuration);
+  - `DataAck` read on the data socket, with the switch to releasing a frame on **acknowledgement**;
+  - protocol errors close the connection, and the in-flight frame is resent.
+
+  The old protocol is dropped.
+- **Acceptance:**
+  - `server_tests` check the test vectors in protocol.md.
+  - `server/tests/test_sim.py` is moved to v1 and still passes.
+  - New sim tests: an ack before the frame is complete is a protocol error; an extra ack is a protocol error; a wrong version is rejected; two control frames in one `send()`, and one frame sent byte by byte, are both handled.
+- **Pi check:** postponed to stage I. From this stage on, the `client/` programs no longer work with the server.
+
+### A1: Core client API
+
+- **Read:** client_plan.md (all), protocol.md, improvements §4.
+- **Touch:** `client_api/` only.
+- **Tasks:** client_plan §5 phase 1:
+  - **Modules:** `protocol.py`, `transport.py`, `events.py`, `frame.py` (geometry from the header, correct stride), `control.py`, `data.py`, `camera.py`, `__init__.py`.
+  - **`tests/fake_server.py`:** speaks v1 as protocol.md specifies, including hold-until-acked and resend. It can be told to drop a connection partway through a frame, send a frame twice, report a failed frame, or reject a capture.
+- **Acceptance:** `python -m unittest discover -s client_api/tests -t .` passes, covering:
+  - the protocol.md test vectors, both encoding and decoding;
+  - frame unpacking, including a row width that's a multiple of 32 bytes;
+  - the handshake, including a wrong version being rejected;
+  - command replies matched by `request_id`, and `CommandError` on an ERROR reply;
+  - `CaptureHandle.state` following the INFO messages;
+  - frames received through `on_frame` and through `wait_for_frame`, in order;
+  - each acknowledgement sent only after the frame is on the queue;
+  - a duplicate frame acknowledged and skipped;
+  - a drop partway through a frame, then a reconnect: the frame is received exactly once;
+  - a full queue stops reading and acknowledging, and nothing is lost when it drains;
+  - the dispatcher survives a listener that raises;
+  - no thread left running after `close()`;
+  - the loss test against the fake server: 1000 captures with random drops, every cookie received exactly once.
+
+### A2: Qt adapter
+
+- **Read:** client_plan §2 and §4 (Events).
+- **Touch:** `client_api/qt.py`, `client_api/tests/test_qt.py`.
+- **Tasks:** a `QObject` that relays the API's events as Qt signals, so that handlers run on the GUI thread.
+- **Acceptance:** `test_qt.py`, run with `QT_QPA_PLATFORM=offscreen` against the fake server: a frame and a message arrive as signals on the GUI thread. If PySide6 isn't installed, the test is skipped and the skip is reported.
+
+### I: Integration
+
+- **Read:** improvements §6 (all), the S5 and A1 handoff notes.
+- **Touch:** new `client_api/tests/integration/`, `server/tests/`. A bug found here is fixed in the owning code (`server/` or `client_api/`) and noted in §5.
+- **Tasks:**
+  1. **Integration tests on the PC:** `server_sim` plus `client_api`, covering every row of improvements §6 that can be simulated. The data client and control client run as **separate processes**.
+  2. **A loss-test script for the Pi:** `client_api/tests/integration/pi_loss_test.py`, for the user to run against the real server.
+- **Acceptance:** all integration tests pass on the PC, including the 1000-capture loss test with random reconnects.
+- **Pi check:**
+  1. The loss-test script on the real camera, with the control client and data client on **different machines**.
+  2. Turn the network off for 30 s during a burst of captures.
+  3. A data client on a second machine takes over the data port.
+  4. Ctrl-C with frames outstanding: the server drains, then exits.
+
+---
+
+## 7. Instructions template for an implementing agent
+
+Fill in the `<…>` parts and give this to the agent for one stage:
+
+```
+You are implementing stage <ID> (<name>) of docs/execution.md in this repository.
+
+1. Read docs/execution.md §2 (rules), §3 (environments), §4 (decisions) and the
+   stage <ID> section.
+2. Read everything that stage's "Read" line lists. docs/server_design.md principles
+   apply throughout.
+3. Read the handoff notes for earlier stages in docs/execution.md §5.
+4. Change only the files that stage's "Touch" line allows. Never modify client/.
+   Write only the code the stage asks for. Do not run any git commands.
+5. Do the stage's tasks. Do not start any other stage's work. Note anything outside the scope
+   in the handoff notes instead of doing it.
+6. Run every automated check in the stage's Acceptance list and report the output.
+   If a check cannot run in this environment, or the build fails for reasons outside
+   the stage's code, say so and stop; do not work around it or mark it passed.
+7. Update docs/execution.md §5 (status and handoff notes) and docs/protocol.md if
+   anything on the wire changed.
+8. Finish with: what changed, the acceptance results, and the Pi check list the user
+   must now run (server stages).
+```
