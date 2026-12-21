@@ -1,6 +1,6 @@
 # Wire Protocol, Version 1
 
-This is the byte-exact specification of the protocol between the remote-camera server and its clients. The server (stage S5) and the `client_api` package (stage A1) are both built from this document. Where it differs from [improvements.md](improvements.md) §3.4, this document wins; the differences are listed in §10.
+This is the byte-exact specification of the protocol between the remote-camera server and its clients. The server (stage 8) and the `client_api` package (stage 2) are both built from this document. Where it differs from [improvements.md](improvements.md) §3.4, this document wins; the differences are listed in §10.
 
 ## 1. General rules
 
@@ -336,7 +336,7 @@ struct ImageDataHeader {
 
 **Body layout.** For `OK`, the body is the frame's plane data as the camera wrote it: `height` rows of `stride` bytes each. `bytesused` is normally `stride × height`. A client finds row `r` at byte `r × stride`, and takes the meaningful bytes of each row from the pixel format, not from `stride`.
 
-For the current sensor mode the expected values are `pixel_format` `"RG12"` (`0x32314752`, 12-bit Bayer RGGB) and `format_modifier` `0x0A00000000000001` (MIPI CSI-2 packed: two pixels in three bytes). A client must check both and report a format it can't unpack instead of guessing. *These two values are to be confirmed on the Pi in stage S5.*
+For the current sensor mode the expected values are `pixel_format` `"RG12"` (`0x32314752`, 12-bit Bayer RGGB) and `format_modifier` `0x0A00000000000001` (MIPI CSI-2 packed: two pixels in three bytes). A client must check both and report a format it can't unpack instead of guessing. *These two values are to be confirmed on the Pi in stage 8.*
 
 ### 6.2 `DataAck`: 4 bytes
 
@@ -356,12 +356,12 @@ One data connection at a time, after a successful handshake.
 |---|---|---|---|
 | `IDLE` (nothing in flight) | the oldest held frame is ready | sends its header, with `attempt` set | `SENDING` |
 | `SENDING` | the whole body has been written (or `bytesused` is 0) | — | `AWAIT_ACK` |
-| `SENDING` | any bytes arrive from the client | protocol error | connection ends |
 | `AWAIT_ACK` | a complete, valid `DataAck` | releases the frame, sends `FRAME_DELIVERED`, returns the buffer to the camera | `IDLE` |
 | `AWAIT_ACK` | 4 bytes that aren't `ACK_MAGIC` | protocol error | connection ends |
 | `IDLE` | any bytes arrive from the client | protocol error | connection ends |
 | any | the connection ends for any reason (§3.4) | a frame in `SENDING` or `AWAIT_ACK` goes back to waiting, unchanged, at the front of the queue | — |
 
+- The server doesn't read the data socket while it is writing a frame; bytes that arrive meanwhile are read once the write has finished.
 - Frames are sent in capture order, one at a time. A frame is resent after a new data client connects, from its header, with `attempt` one higher and the same `frame_seq` and `image_id`.
 - There is no acknowledgement timeout. A connected client that is slow to acknowledge holds the frame, and that is how a client pushes back. TCP keepalive and the 5 s send timeout catch dead links.
 - A failed frame (`status` not `OK`) is sent as a header with no body and acknowledged like any other frame.

@@ -2,16 +2,18 @@
 """Automated Pi checks for the server (docs/execution.md §6). Run on the Raspberry Pi, with the camera
 attached and no other copy of the server running.
 
-S1 checks:
+Stage 4 checks:
   1. The message client is killed mid-session, and the server keeps running.
   2. The server is restarted straight after stopping, and binds (perhaps after a retry).
   3. SIGTERM and SIGINT (Ctrl-C) both shut it down cleanly, and the next run starts normally.
 
-Until S2, the server can only shut down while every port is serving a client, so a client stays
-connected on all three ports whenever the server is stopped.
+Stage 5 checks (check 4, turning the client machine's network off, needs a second machine and stays manual):
+  1. Each of the three sockets is disconnected and reconnected, and each port takes the new client.
+  2. A second listener on the message port receives the messages too.
+  3. The data client is killed while a frame is being sent; after reconnecting, a capture works.
 
-Speaks today's protocol: a STATUS command is the single byte 0, and replies arrive as plain text on
-the message port.
+Speaks today's protocol: commands are a type byte plus raw value bytes, replies arrive as plain text
+on the message port, and each frame is a 32-byte header ("<IQIqq") followed by bytesused bytes.
 """
 
 from __future__ import annotations
@@ -32,10 +34,14 @@ MESSAGE_PORT = 10002
 DATA_PORT = 10003
 
 STATUS = b"\x00"
+CAPTURE = b"\x01"
+FRAME_HEADER = struct.Struct("<IQIqq")   # image_id, timestamp, bytesused, frame duration, exposure
 
 STARTUP_TIMEOUT = 30.0      # camera setup, plus a bind retry or two
 SHUTDOWN_TIMEOUT = 15.0
 REPLY_TIMEOUT = 5.0
+FRAME_TIMEOUT = 20.0
+SETTLE = 0.5                # time for the server to register a new connection
 
 
 @dataclass
@@ -43,6 +49,15 @@ class Result:
     name: str
     passed: bool
     detail: str
+
+
+@dataclass
+class FrameHeader:
+    image_id: int
+    timestamp: int
+    bytesused: int
+    frame_duration: int
+    exposure: int
 
 
 class Server:
@@ -116,6 +131,51 @@ def close_abruptly(sock: socket.socket) -> None:
     sock.close()
 
 
+def recv_exact(sock: socket.socket, count: int) -> bytes:
+    data = bytearray(count)
+    view = memoryview(data)
+    position = 0
+
+    while position < count:
+        received = sock.recv_into(view[position:])
+
+        if received == 0:
+            raise ConnectionError("connection closed by the server")
+
+        position += received
+
+    return bytes(data)
+
+
+def drain(sock: socket.socket) -> None:
+    """Discard anything already waiting on a socket."""
+
+    sock.settimeout(0.2)
+
+    try:
+        while sock.recv(65536):
+            pass
+
+    except (socket.timeout, BlockingIOError):
+        pass
+
+    finally:
+        sock.settimeout(REPLY_TIMEOUT)
+
+
+def reply_arrives(sock: socket.socket, timeout: float) -> bool:
+    sock.settimeout(timeout)
+
+    try:
+        return bool(sock.recv(4096))
+
+    except socket.timeout:
+        return False
+
+    finally:
+        sock.settimeout(REPLY_TIMEOUT)
+
+
 class Session:
     """One client on each of the three ports."""
 
@@ -124,15 +184,53 @@ class Session:
         self.message: socket.socket = connect(MESSAGE_PORT, timeout)
         self.data: socket.socket = connect(DATA_PORT, timeout)
 
+        time.sleep(SETTLE)
+
         if not server.alive():
             raise RuntimeError("the server exited during startup")
 
     def status(self) -> str:
-        """Send STATUS and return the reply from the message port."""
+        """Send STATUS and return the reply from the message port. Retried a few times: a reply sent
+        before the server has registered a new message client isn't kept for it."""
 
-        self.control.sendall(STATUS)
+        for _ in range(5):
+            drain(self.message)
+            self.control.sendall(STATUS)
 
-        return self.message.recv(4096).decode(errors="replace")
+            self.message.settimeout(1.0)
+
+            try:
+                reply = self.message.recv(4096)
+
+                if reply:
+                    return reply.decode(errors="replace")
+
+            except socket.timeout:
+                pass
+
+            finally:
+                self.message.settimeout(REPLY_TIMEOUT)
+
+        return ""
+
+    def capture(self, cookie: int) -> None:
+        self.control.sendall(CAPTURE + struct.pack("<Q", cookie))
+
+    def receive_frame(self, cookie: int) -> FrameHeader:
+        """Receive frames until the one with this cookie arrives, and return its header."""
+
+        self.data.settimeout(FRAME_TIMEOUT)
+
+        try:
+            while True:
+                header = FrameHeader(*FRAME_HEADER.unpack(recv_exact(self.data, FRAME_HEADER.size)))
+                recv_exact(self.data, header.bytesused)
+
+                if header.image_id == cookie:
+                    return header
+
+        finally:
+            self.data.settimeout(REPLY_TIMEOUT)
 
     def close(self) -> None:
         for sock in (self.control, self.message, self.data):
@@ -140,7 +238,7 @@ class Session:
 
 
 def stop_check(name: str, server: Server, session: Session, sig: signal.Signals, expected_text: str) -> Result:
-    """Stop the server with sig while every port has a client, and check it exits cleanly."""
+    """Stop the server with sig and check it exits cleanly."""
 
     code = server.stop(sig)
     session.close()
@@ -181,14 +279,17 @@ def start_check(name: str, binary: Path, log_path: Path) -> tuple[Result, Server
     return Result(name, True, detail), server, session
 
 
+# Stage 4
+
+
 def message_client_killed_check(server: Server, session: Session) -> Result:
     """Kill the message client mid-session, then make the server write replies to the dead connection."""
 
-    name = "1. message client killed mid-session; server keeps running"
+    name = "4.1 message client killed mid-session; server keeps running"
 
     close_abruptly(session.message)
 
-    # Each STATUS reply is written to the dead connection. Before S1 this raised SIGPIPE.
+    # Each STATUS reply is written to the dead connection. Before stage 4 this raised SIGPIPE.
     try:
         for _ in range(5):
             session.control.sendall(STATUS)
@@ -202,62 +303,169 @@ def message_client_killed_check(server: Server, session: Session) -> Result:
     if not server.alive():
         return Result(name, False, f"server exited with code {server.process.returncode}")
 
-    # Reconnecting may not be served until S2. Either way, keep a client on the message port for shutdown.
+    # Keep a client on the message port for the rest of the run. It is served from stage 5 on.
     session.message = connect(MESSAGE_PORT, REPLY_TIMEOUT)
-    session.message.settimeout(2.0)
+    time.sleep(SETTLE)
 
-    try:
-        served = bool(session.status())
-
-    except OSError:
-        served = False
-
-    session.message.settimeout(REPLY_TIMEOUT)
+    served = bool(session.status())
     reconnect = "a reconnected message client is served" if served else \
-        "a reconnected message client is not served yet (expected until S2)"
+        "a reconnected message client is not served (expected before stage 5)"
 
     return Result(name, True, f"still running; {reconnect}")
 
 
-def run_checks(binary: Path, log_dir: Path) -> list[Result]:
+def run_stage4(binary: Path, log_dir: Path) -> list[Result]:
     results: list[Result] = []
     server: Server | None = None
 
     try:
         # First run: the message client is killed mid-session, then stop with SIGTERM.
-        started, server, session = start_check("first start", binary, log_dir / "pi_check_run1.log")
+        started, server, session = start_check("4 first start", binary, log_dir / "pi_check_stage4_run1.log")
         results.append(started)
 
         if session is None:
             return results
 
         results.append(message_client_killed_check(server, session))
-        results.append(stop_check("3a. SIGTERM gives a clean shutdown", server, session, signal.SIGTERM, "SIGTERM"))
+        results.append(stop_check("4.3a SIGTERM gives a clean shutdown", server, session, signal.SIGTERM,
+                                  "SIGTERM"))
 
         # Second run, straight away: the port's last connections are still closing.
-        started, server, session = start_check("2. restart straight after stopping binds", binary,
-                                               log_dir / "pi_check_run2.log")
+        started, server, session = start_check("4.2 restart straight after stopping binds", binary,
+                                               log_dir / "pi_check_stage4_run2.log")
         results.append(started)
 
         if session is None:
             return results
 
-        results.append(stop_check("3b. SIGINT (Ctrl-C) gives a clean shutdown", server, session, signal.SIGINT,
+        results.append(stop_check("4.3b SIGINT (Ctrl-C) gives a clean shutdown", server, session, signal.SIGINT,
                                   "SIGINT"))
 
         # Third run: after a Ctrl-C shutdown, the camera and ports are free again.
-        started, server, session = start_check("3c. next run after Ctrl-C starts normally", binary,
-                                               log_dir / "pi_check_run3.log")
+        started, server, session = start_check("4.3c next run after Ctrl-C starts normally", binary,
+                                               log_dir / "pi_check_stage4_run3.log")
         results.append(started)
 
         if session is not None:
-            results.append(stop_check("final SIGTERM shutdown", server, session, signal.SIGTERM, "SIGTERM"))
+            results.append(stop_check("4 final SIGTERM shutdown", server, session, signal.SIGTERM, "SIGTERM"))
 
         return results
 
     except OSError as error:
         # A connection failing outside a check, most likely because the server has gone.
-        results.append(Result("unexpected network error", False, str(error)))
+        results.append(Result("4 unexpected network error", False, str(error)))
+        return results
+
+    finally:
+        if server is not None:
+            server.kill()
+
+
+# Stage 5
+
+
+def reconnect_each_port_check(session: Session) -> Result:
+    """Close each client in turn, reconnect it, and check the port serves the new one."""
+
+    name = "5.1 each port takes a new client after a disconnect"
+
+    session.control.close()
+    session.control = connect(CONTROL_PORT, REPLY_TIMEOUT)
+    time.sleep(SETTLE)
+
+    if not session.status():
+        return Result(name, False, "control port: no reply after reconnecting")
+
+    session.message.close()
+    session.message = connect(MESSAGE_PORT, REPLY_TIMEOUT)
+    time.sleep(SETTLE)
+
+    if not session.status():
+        return Result(name, False, "message port: no reply on the reconnected socket")
+
+    session.data.close()
+    session.data = connect(DATA_PORT, REPLY_TIMEOUT)
+    time.sleep(SETTLE)
+
+    session.capture(201)
+    header = session.receive_frame(201)
+
+    return Result(name, True, f"control, message and data all served; frame of {header.bytesused} bytes received")
+
+
+def second_listener_check(session: Session) -> Result:
+    """Connect a second message client and check both receive a reply."""
+
+    name = "5.2 a second message listener receives messages too"
+
+    second = connect(MESSAGE_PORT, REPLY_TIMEOUT)
+    time.sleep(SETTLE)
+
+    try:
+        drain(session.message)
+        drain(second)
+
+        session.control.sendall(STATUS)
+
+        first_got = reply_arrives(session.message, REPLY_TIMEOUT)
+        second_got = reply_arrives(second, REPLY_TIMEOUT)
+
+    finally:
+        second.close()
+
+    if first_got and second_got:
+        return Result(name, True, "both listeners received the reply")
+
+    return Result(name, False, f"first listener: {'yes' if first_got else 'no'}, "
+                               f"second listener: {'yes' if second_got else 'no'}")
+
+
+def killed_mid_frame_check(session: Session) -> Result:
+    """Kill the data client part way through a frame, reconnect, and capture again."""
+
+    name = "5.3 data client killed mid-frame; capture works after reconnecting"
+
+    session.capture(301)
+
+    session.data.settimeout(FRAME_TIMEOUT)
+    header = FrameHeader(*FRAME_HEADER.unpack(recv_exact(session.data, FRAME_HEADER.size)))
+    recv_exact(session.data, min(1024 * 1024, header.bytesused // 2))
+
+    close_abruptly(session.data)
+
+    session.data = connect(DATA_PORT, REPLY_TIMEOUT)
+    time.sleep(SETTLE)
+
+    session.capture(302)
+    received = session.receive_frame(302)
+
+    return Result(name, True, f"frame {received.image_id} received in full ({received.bytesused} bytes)")
+
+
+def run_stage5(binary: Path, log_dir: Path) -> list[Result]:
+    results: list[Result] = []
+    server: Server | None = None
+
+    try:
+        started, server, session = start_check("5 start", binary, log_dir / "pi_check_stage5.log")
+        results.append(started)
+
+        if session is None:
+            return results
+
+        for check in (reconnect_each_port_check, second_listener_check, killed_mid_frame_check):
+            try:
+                results.append(check(session))
+
+            except (OSError, ConnectionError, struct.error) as error:
+                results.append(Result(f"5 {check.__name__}", False, f"{type(error).__name__}: {error}"))
+
+        results.append(stop_check("5 SIGTERM shutdown", server, session, signal.SIGTERM, "SIGTERM"))
+
+        return results
+
+    except OSError as error:
+        results.append(Result("5 unexpected network error", False, str(error)))
         return results
 
     finally:
@@ -269,6 +477,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--server", type=Path, default=Path("server/build/server"), help="the server binary")
     parser.add_argument("--logs", type=Path, default=Path("/tmp"), help="folder for the server's log files")
+    parser.add_argument("--stage", choices=["4", "5", "all"], default="all", help="which stage's checks to run")
     args = parser.parse_args()
 
     if not args.server.is_file():
@@ -280,14 +489,20 @@ def main() -> int:
         print(f"Something is already listening on port(s) {busy}. Stop any running server first.")
         return 2
 
-    results = run_checks(args.server, args.logs)
+    results: list[Result] = []
+
+    if args.stage in ("4", "all"):
+        results += run_stage4(args.server, args.logs)
+
+    if args.stage in ("5", "all"):
+        results += run_stage5(args.server, args.logs)
 
     print()
     for result in results:
         print(f"{'PASS' if result.passed else 'FAIL'}  {result.name}: {result.detail}")
 
     failed = sum(not result.passed for result in results)
-    print(f"\n{len(results) - failed} passed, {failed} failed. Server logs: {args.logs}/pi_check_run*.log")
+    print(f"\n{len(results) - failed} passed, {failed} failed. Server logs: {args.logs}/pi_check_*.log")
 
     return 0 if failed == 0 else 1
 

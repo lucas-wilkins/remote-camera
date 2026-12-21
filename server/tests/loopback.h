@@ -1,11 +1,6 @@
 //
-// Loopback helpers for the server tests: a free port, a client that connects to it, and a
-// guard that stops a server at the end of a test.
-//
-// Today's servers can only stop cleanly while they are serving a client: otherwise the worker
-// thread is blocked in accept() and stop() waits for it forever. So each test declares its
-// Client first and its Running server second. The server is then stopped (while the client is
-// still connected) before the client closes, even when a CHECK fails.
+// Loopback helpers for the server tests: a free port, a client that connects to it, and waiting
+// for a condition to become true.
 //
 
 #ifndef SERVER_TESTS_LOOPBACK_H
@@ -20,6 +15,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstring>
+#include <functional>
 #include <string>
 #include <thread>
 
@@ -56,6 +52,24 @@ inline int free_port()
     close(fd);
 
     return ntohs(addr.sin_port);
+}
+
+
+// Poll condition until it is true or the timeout passes. Returns whether it became true.
+inline bool eventually(const std::function<bool()>& condition,
+                       std::chrono::milliseconds timeout = LOOPBACK_TIMEOUT)
+{
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+
+    while (!condition())
+    {
+        if (std::chrono::steady_clock::now() > deadline)
+            return false;
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+
+    return true;
 }
 
 
@@ -132,24 +146,30 @@ public:
         return received;
     }
 
+    // Read and discard until the server closes the connection. Returns false if it is still open
+    // after the timeout.
+    bool wait_closed(std::chrono::milliseconds timeout = LOOPBACK_TIMEOUT)
+    {
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        char discard[65536];
+
+        while (std::chrono::steady_clock::now() < deadline)
+        {
+            ssize_t n = recv(fd_, discard, sizeof(discard), 0);
+
+            if (n == 0 || (n < 0 && errno == ECONNRESET))
+                return true;
+
+            if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
+                return true;
+        }
+
+        return false;
+    }
+
 private:
 
     int fd_ = -1;
-};
-
-
-// Owns a server and stops it before it is destroyed.
-template <class Server>
-struct Running
-{
-    Server server;
-
-    explicit Running(int port) : server(port) {}
-
-    ~Running()
-    {
-        server.stop();
-    }
 };
 
 

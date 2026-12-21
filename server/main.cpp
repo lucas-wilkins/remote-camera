@@ -20,17 +20,20 @@
 class DataServer : public SendServer<libcamera::Request*>
 {
 public:
-    DataServer(int port) : SendServer(port) {};
+    DataServer(int port) : SendServer(port, false) {};
 
     ~DataServer() override
     {
-        SendServer::stop();
+        stop();
     }
 
     std::mutex requestMutex;
     std::queue<std::unique_ptr<libcamera::Request>> requests;
 
-    bool sendPlane(int sock_fd, const libcamera::FrameBuffer::Plane &plane)
+    /*
+     * Write one plane. Throws if the plane can't be mapped or the write fails.
+     */
+    void sendPlane(const libcamera::FrameBuffer::Plane &plane)
     {
         const int fd = plane.fd.get();
         const size_t offset = plane.offset;
@@ -56,7 +59,7 @@ public:
 
         try {
             write_all_bytes(
-                sock_fd,
+                getClientFd(),
                 std::span<const std::byte>(data, length));
         } catch (...) {
             munmap(mapping, map_length);
@@ -64,12 +67,17 @@ public:
         }
 
         munmap(mapping, map_length);
-        return true;
     }
 
-    void sendFunction(libcamera::Request* data) override
+    /*
+     * Send one completed request. Returns false if the connection ended: any failure part way
+     * through a frame leaves the client's stream unusable, so the connection is closed.
+     */
+    bool sendFunction(libcamera::Request* data) override
     {
         std::cout << "Sending camera data\n";
+
+        bool connectionOpen = true;
 
         try
         {
@@ -77,7 +85,7 @@ public:
             for (const auto &[stream, buffer] : data->buffers())
             {
                 if (data->status() == libcamera::Request::RequestCancelled)
-                    return;
+                    return true;
 
                 const libcamera::ControlList &metadata = data->metadata();
                 const libcamera::FrameMetadata &frameMetadata = buffer->metadata();
@@ -126,21 +134,24 @@ public:
 
                 // Write the main data
                 for (const auto& plane : buffer->planes())
-                    sendPlane(getClientFd(), plane);
-
+                    sendPlane(plane);
             }
 
         }
         catch (const std::exception& e)
         {
-            std::cerr << e.what() << '\n';
+            std::cerr << "Error sending camera data: " << e.what() << '\n';
+            connectionOpen = false;
         }
         catch (...)
         {
             std::cerr << "Unknown error while sending camera data\n";
+            connectionOpen = false;
         }
 
         requests.pop(); // Destroys item
+
+        return connectionOpen;
     }
 };
 
@@ -285,6 +296,11 @@ public:
             {
                messageServer->send(msg);
             });
+
+            // Start the servers' threads now that they are fully set up.
+            controlServer->start();
+            messageServer->start();
+            dataServer->start();
 
 
         }

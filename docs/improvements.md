@@ -71,7 +71,7 @@ Small changes, all made in one place:
   ```
 
   When keepalive gives up, the socket is marked with an error. The next `poll` reports `POLLERR`/`POLLHUP` and the next `write` fails.
-- **Send timeout** on client sockets (`SO_SNDTIMEO`, e.g. 5 s). A client that stops reading makes `write()` fail with `EAGAIN`, which is treated as a disconnect, instead of blocking the worker forever. 5 s is far longer than any single `write()` chunk takes on a working link. The timeout applies per call, not per frame. Under principle 1, a timeout is never a reason to drop a frame: the frame is resent after the client reconnects.
+- **Send timeout** on client sockets (`SO_SNDTIMEO`, e.g. 5 s). A client that stops reading makes `write()` fail with `EAGAIN`, which is treated as a disconnect, instead of blocking the worker forever. The timeout applies to each `send()` call, and a call that moves any bytes within it returns normally, so a slow but working link never times out; only a link that moves nothing for 5 s does. Under principle 1, a timeout is never a reason to drop a frame: the frame is resent after the client reconnects.
 - **`TCP_NODELAY`** on the control and message sockets on the server, and on the data socket on the client, so short commands, replies and acknowledgements aren't held back by Nagle's algorithm.
 
 ### 3.2 Connection lifecycle (in `TCPServer` / `SendServer`)
@@ -113,7 +113,7 @@ while (running_) {
 
 `send()` locks the queue mutex, pushes, and writes to the `eventfd`. `stop()` does the same after clearing `running_`. This also fixes the unlocked `dataQueue`. `DataServer` overrides `sendPending()` to work from its list of outstanding frames (§3.3) instead of a simple queue that empties as it sends.
 
-`DataServer` writes a frame in chunks of about 1 MB, running the `poll` between chunks. A disconnect is therefore noticed during a long transfer, not only after it. An acknowledgement arriving mid-transfer is a protocol error (the frame isn't complete yet), which is handled as in §3.4.
+`DataServer` writes each frame in one blocking write, and only looks at the socket again once it has finished. A disconnect during the write shows up as the write failing (at the latest after the send timeout), and a new client that connects meanwhile takes over once the write ends. Bytes from the client that arrive during the write are read afterwards.
 
 **Newest client wins.** The single worker currently can't accept a new client while it is serving an old one. The usual reconnect case is a client restarted after a crash or a network blip, while the server still holds the old half-open connection. To handle it, the listening fd is added to the same `poll` set. When it becomes readable, the worker accepts the new connection, closes the old one, logs "Client replaced (from <address>)", and continues with the new fd. A reconnect then takes effect immediately instead of waiting for keepalive to time out, and so do any resends it triggers. The `accept`/replace logic lives in `TCPServer`, so `mainLoop` subclasses get it for free through a helper such as `pollClient(extraFds, timeout)`.
 
@@ -264,8 +264,7 @@ struct DataAck {
 
 This is fixed-size, and it is the only thing the data client ever sends after `Hello`. It carries no ID: it always refers to the frame currently in flight (§3.3). `DataServer` reads it into a small accumulating buffer, since 4 bytes may still arrive split across reads. The following are all protocol errors that end the connection, after which the in-flight frame is resent:
 - a bad magic,
-- an ack while nothing is in flight,
-- an ack before the frame has been fully written.
+- an ack while nothing is in flight.
 
 There is no reply. With `TCP_NODELAY` on the client, the ack reaches the server quickly.
 
@@ -355,7 +354,7 @@ The API's fake server and a small Python test script can run these by hand or in
 | Restart the data client program (new `client_id`) with frames outstanding | Leftover frames arrive and are kept |
 | Connect a data client from a second machine | It takes over the data port; outstanding frames go to it; the log shows the switch |
 | Data client stops reading | Send timeout ends the connection; the frame is resent once the client reconnects |
-| Data client sends an extra ack (nothing in flight), or acks a frame before it has been fully sent | Connection is closed as a protocol error; no frame is released wrongly; the in-flight frame is resent on reconnect |
+| Data client sends an extra ack (nothing in flight) | Connection is closed as a protocol error; no frame is released wrongly; the in-flight frame is resent on reconnect |
 | Data client is slow to acknowledge | The next frame waits; captures are refused once the pool is empty; nothing is lost |
 | Run for a long time with many captures | The number of requests and framebuffers never changes; memory use is flat |
 | Camera cancels a request | Data client gets a header with a non-OK status and acks it; control client gets a "failed" INFO; the buffer is freed |

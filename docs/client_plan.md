@@ -150,4 +150,4 @@ Events are small frozen dataclasses: `ConnectionEvent(socket, state, reason)`, `
 1. **Core API.** `protocol.py`, `transport.py` (keepalive, `TCP_NODELAY`, reconnect), `events.py`, `frame.py`, `MessageClient`, `ControlClient`, `DataClient` and `RemoteCamera`, all speaking v1. `tests/fake_server.py` speaks v1, including holding frames until acknowledged and resending them.
 2. **Qt adapter.** `qt.py`.
 
-The API is tested against the fake server until the server reaches v1 ([execution.md](execution.md) stage S5). After that, it is tested against the real server as well.
+The API is tested against the fake server until the server reaches v1 ([execution.md](execution.md) stage 8). After that, it is tested against the real server as well.

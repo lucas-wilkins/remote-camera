@@ -5,26 +5,32 @@
 #ifndef SERVER_SERVERS_H
 #define SERVER_SERVERS_H
 
-#include <atomic>
-#include <mutex>
-#include <condition_variable>
-#include <optional>
-#include <stdexcept>
-#include <iostream>
-#include <thread>
-#include <cstring>
-#include <unistd.h>
 #include <arpa/inet.h>
-#include <format>
-#include <syncstream>
-#include <poll.h>
-#include <functional>
-#include <queue>
-#include <string>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <sys/eventfd.h>
 #include <sys/socket.h>
+#include <sys/time.h>
+#include <unistd.h>
+
+#include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <cstdint>
+#include <cstring>
+#include <deque>
+#include <format>
+#include <functional>
+#include <iostream>
+#include <mutex>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <syncstream>
+#include <thread>
+#include <utility>
+#include <vector>
 
 #include "constants.h"
 #include "rc_utils.h"
@@ -33,108 +39,169 @@
 /*
  * TCP server base class
  *
- * Each concrete server class stops its worker thread in its own destructor, by calling its own
- * stop() explicitly. That way the worker never runs mainLoop() on a part of the object that has
- * already been destroyed. ~TCPServer only stops what TCPServer itself owns, without a virtual call.
+ * Owns the listening port and the worker thread. The worker opens the port and calls serve(),
+ * which subclasses implement. Anything that escapes serve() is logged, and the port is opened again.
+ *
+ * Call start() once the object is fully constructed and its callbacks are set: the worker calls
+ * virtual functions, so it must not run while a subclass is still being built. Each concrete server
+ * class calls stop() in its own destructor, so the worker never runs on a part of the object that
+ * has already been destroyed.
+ *
+ * The worker waits with poll(). Other threads never touch a client socket; they queue work and
+ * call wake(), which makes the worker's poll() return.
  */
 
 
 class TCPServer
 {
 public:
-    explicit TCPServer(int port);
+
+    TCPServer(int port, bool noDelay);
     virtual ~TCPServer();
 
-    virtual void mainLoop() = 0;
-    bool connected();
-    virtual void stop();
-
-    void setErrorMessageCallback(std::function<void(std::string)> callback);
-    std::function<void(std::string)> getErrorMessageCallback();
-
-    int getClientFd();
-    int getPort();
-    std::thread* getWorkerThread();
-
-private:
-    int port_;
+    TCPServer(const TCPServer&) = delete;
+    TCPServer& operator=(const TCPServer&) = delete;
 
     void start();
-    void run();
-    void serve();
-    int openListeningSocket();
-    void waitWhileRunning(std::chrono::milliseconds duration);
+    void stop();
 
-    int client_fd_ = -1;
+    bool connected() const;
+    int getPort() const;
 
-    std::thread worker_;
-
-    bool connected_ = false;
-
-    std::function<void(std::string)> errorMessageCallback_ = [this](std::string msg)
-    {
-        write_all(client_fd_, msg);
-        std::cerr << msg << std::endl;
-    };
-
+    // Client socket settings: a dead peer is noticed after about 5 + 2 * 3 = 11 s without traffic,
+    // and a client that stops reading makes a blocked write fail after the send timeout.
+    static constexpr int KEEPALIVE_IDLE_S = 5;
+    static constexpr int KEEPALIVE_INTERVAL_S = 2;
+    static constexpr int KEEPALIVE_COUNT = 3;
+    static constexpr std::chrono::seconds SEND_TIMEOUT{5};
 
 protected:
-    std::atomic<bool> running_{false};
 
+    // Runs on the worker thread while the port is open, and returns once running_ is false.
+    virtual void serve(int listen_fd) = 0;
+
+    // Any thread: make the worker's poll() return.
+    void wake();
+
+    // Worker thread only.
+    void drainWake();
+    int acceptClient(int listen_fd);
+    int wakeFd() const;
+    void waitWhileRunning(std::chrono::milliseconds duration);
+
+    std::atomic<bool> running_{false};
+    std::atomic<bool> connected_{false};
+
+private:
+
+    void run();
+    int openListeningSocket();
+    void configureClientSocket(int fd) const;
+
+    int port_;
+    bool noDelay_;
+    int wakeFd_;
+
+    std::thread worker_;
 };
 
-inline TCPServer::TCPServer(int port)
+
+inline TCPServer::TCPServer(int port, bool noDelay) : port_(port), noDelay_(noDelay)
 {
-    port_ = port;
-    client_fd_ = 0;
-    start();
+    wakeFd_ = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+
+    if (wakeFd_ < 0)
+        throw std::runtime_error(std::format("eventfd failed: {}", std::strerror(errno)));
 }
+
 
 inline TCPServer::~TCPServer()
 {
-    TCPServer::stop();
+    stop();
+    close(wakeFd_);
 }
 
-inline std::thread* TCPServer::getWorkerThread()
+
+inline void TCPServer::start()
 {
-    return &worker_;
-}
+    if (worker_.joinable())
+        return; // already started
 
-inline void TCPServer::start() {
-    bool expected = false;
-    if (!running_.compare_exchange_strong(expected, true)) {
-        return; // already running
-    }
-
+    running_ = true;
     worker_ = std::thread(&TCPServer::run, this);
 }
 
-inline void TCPServer::stop() {
 
-    // Already stopped, for example by a derived class's destructor.
-    if (!worker_.joinable()) {
+inline void TCPServer::stop()
+{
+    // Not started, or already stopped (for example by a derived class's destructor).
+    if (!worker_.joinable())
         return;
-    }
 
     running_ = false;
+    wake();
 
-    std::cout << "Joining TCP server worker thread\n";
+    std::cout << std::format("Stopping TCP server on port {}\n", port_);
     worker_.join();
 }
 
-/*
- * The worker thread. Nothing escapes it: an error is logged, and after a short wait the
- * server starts listening again.
- */
-inline void TCPServer::run() {
 
+inline bool TCPServer::connected() const
+{
+    return connected_;
+}
+
+
+inline int TCPServer::getPort() const
+{
+    return port_;
+}
+
+
+inline void TCPServer::wake()
+{
+    const uint64_t one = 1;
+
+    // Can only fail if the counter is about to overflow, in which case the worker is woken anyway.
+    [[maybe_unused]] ssize_t n = write(wakeFd_, &one, sizeof(one));
+}
+
+
+inline void TCPServer::drainWake()
+{
+    uint64_t count;
+
+    [[maybe_unused]] ssize_t n = read(wakeFd_, &count, sizeof(count));
+}
+
+
+inline int TCPServer::wakeFd() const
+{
+    return wakeFd_;
+}
+
+
+/*
+ * The worker thread. Nothing escapes it: an error is logged, and after a short wait the port is
+ * opened again.
+ */
+inline void TCPServer::run()
+{
     std::cout << std::format("TCP server starting on port {}\n", port_);
 
     while (running_)
     {
+        int listen_fd = -1;
+
         try
         {
-            serve();
+            listen_fd = openListeningSocket();
+
+            if (listen_fd >= 0)
+            {
+                std::osyncstream(std::cout) << std::format("TCP server listening on port {}\n", port_);
+                serve(listen_fd);
+            }
         }
         catch (const std::exception& e)
         {
@@ -145,6 +212,12 @@ inline void TCPServer::run() {
             std::cerr << std::format("Port {}: unknown server error. Restarting\n", port_);
         }
 
+        // Close the listening socket however serve() ended, so the port can be bound again.
+        if (listen_fd >= 0)
+            close(listen_fd);
+
+        connected_ = false;
+
         // Only waits after an error: when stopping, running_ is already false.
         waitWhileRunning(std::chrono::seconds(1));
     }
@@ -154,72 +227,15 @@ inline void TCPServer::run() {
 
 
 /*
- * Listen, then serve one client at a time until the server is stopped.
- */
-inline void TCPServer::serve() {
-
-    int server_fd = openListeningSocket();
-
-    if (server_fd < 0) {
-        return; // stopped before the port could be opened
-    }
-
-    // Close the listening socket however this function ends, so the port can be bound again.
-    struct CloseOnExit
-    {
-        int fd;
-        ~CloseOnExit() { close(fd); }
-    } listening{server_fd};
-
-    sockaddr_in client{};
-
-    while (running_)
-    {
-        std::osyncstream(std::cout) << "TCP server listening on port " << port_ << std::endl;
-
-        socklen_t client_len = sizeof(client);
-        client_fd_ = accept(server_fd, (sockaddr*)&client, &client_len);
-
-        if (client_fd_ < 0) {
-            perror("accept");
-            continue;
-        }
-
-        connected_ = true;
-        std::cout << "Client Connected\n";
-
-        // An error while serving this client ends its connection, not the server.
-        try
-        {
-            mainLoop();
-        }
-        catch (const std::exception& e)
-        {
-            std::cerr << "Error: " << e.what() << std::endl;
-        }
-        catch (...)
-        {
-            std::cerr << "Error: unknown exception while serving a client" << std::endl;
-        }
-
-        std::cout << "Client Disconnected\n";
-        connected_ = false;
-
-        close(client_fd_);
-    }
-}
-
-
-/*
  * Open a socket listening on port_. On failure, log it and try again every 2 s.
  * Returns -1 if the server is stopped first.
  */
-inline int TCPServer::openListeningSocket() {
-
+inline int TCPServer::openListeningSocket()
+{
     while (running_)
     {
         const char* step = "socket";
-        int fd = socket(AF_INET, SOCK_STREAM, 0);
+        int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
 
         if (fd >= 0)
         {
@@ -256,39 +272,256 @@ inline int TCPServer::openListeningSocket() {
 
 
 /*
+ * Accept a waiting client and apply the client socket settings. Returns -1 on failure.
+ */
+inline int TCPServer::acceptClient(int listen_fd)
+{
+    sockaddr_in address{};
+    socklen_t length = sizeof(address);
+
+    int fd = accept4(listen_fd, (sockaddr*)&address, &length, SOCK_CLOEXEC);
+
+    if (fd < 0)
+    {
+        std::cerr << std::format("Port {}: accept failed ({})\n", port_, std::strerror(errno));
+
+        // A failure that repeats (for example, out of file descriptors) must not spin the worker.
+        waitWhileRunning(std::chrono::milliseconds(100));
+        return -1;
+    }
+
+    configureClientSocket(fd);
+
+    char text[INET_ADDRSTRLEN] = "?";
+    inet_ntop(AF_INET, &address.sin_addr, text, sizeof(text));
+
+    std::cout << std::format("Port {}: client connected from {}:{}\n", port_, text, ntohs(address.sin_port));
+
+    return fd;
+}
+
+
+inline void TCPServer::configureClientSocket(int fd) const
+{
+    const int on = 1;
+    const int idle = KEEPALIVE_IDLE_S;
+    const int interval = KEEPALIVE_INTERVAL_S;
+    const int count = KEEPALIVE_COUNT;
+
+    setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &on, sizeof(on));
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &interval, sizeof(interval));
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &count, sizeof(count));
+
+    timeval timeout{};
+    timeout.tv_sec = SEND_TIMEOUT.count();
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+
+    // Short commands and replies go out at once instead of waiting to be combined.
+    if (noDelay_)
+        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof(on));
+}
+
+
+/*
  * Sleep for up to duration, returning early once the server is stopped.
  */
-inline void TCPServer::waitWhileRunning(std::chrono::milliseconds duration) {
-
+inline void TCPServer::waitWhileRunning(std::chrono::milliseconds duration)
+{
     const auto deadline = std::chrono::steady_clock::now() + duration;
 
-    while (running_ && std::chrono::steady_clock::now() < deadline)
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    while (running_)
+    {
+        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+            deadline - std::chrono::steady_clock::now());
+
+        if (left.count() <= 0)
+            return;
+
+        pollfd wake{wakeFd_, POLLIN, 0};
+        poll(&wake, 1, static_cast<int>(left.count()));
+
+        drainWake();
+    }
 }
 
-inline int TCPServer::getClientFd()
+
+/*
+ * Single-client server: one client at a time, and the newest client wins.
+ *
+ * While a client is being served, the listening socket is watched too. A new connection replaces
+ * the current one at once, instead of waiting behind a connection that may be half-open (for
+ * example, a client restarted after a crash or a network blip). Used for the control and data ports.
+ */
+
+
+class SingleClientServer : public TCPServer
 {
-    return client_fd_;
+public:
+
+    using TCPServer::TCPServer;
+
+    int getClientFd() const;
+
+protected:
+
+    // Serve the connected client, returning when its connection should end. Wait with pollClient().
+    virtual void mainLoop() = 0;
+
+    struct ClientEvents
+    {
+        short client = 0;    // poll events on the client socket
+        bool ended = false;  // the connection must end: hung up, failed, or replaced by a new client
+    };
+
+    // Wait up to timeoutMs for bytes or a hang-up on the client, a wake-up, or a new client.
+    ClientEvents pollClient(short clientEvents, int timeoutMs);
+
+private:
+
+    void serve(int listen_fd) override;
+    int waitForClient();
+
+    std::atomic<int> clientFd_{-1};
+
+    // Worker thread only.
+    int listenFd_ = -1;
+    int replacement_ = -1;   // a newly accepted client, served as soon as the current one is closed
+};
+
+
+inline int SingleClientServer::getClientFd() const
+{
+    return clientFd_;
 }
 
-inline int TCPServer::getPort()
+
+inline void SingleClientServer::serve(int listen_fd)
 {
-    return port_;
+    listenFd_ = listen_fd;
+
+    while (running_)
+    {
+        // A client that replaced the last one is served straight away; otherwise wait for one.
+        int fd = std::exchange(replacement_, -1);
+
+        if (fd < 0)
+            fd = waitForClient();
+
+        if (fd < 0)
+            continue;
+
+        clientFd_ = fd;
+        connected_ = true;
+
+        // An error while serving this client ends its connection, not the server.
+        try
+        {
+            mainLoop();
+        }
+        catch (const std::exception& e)
+        {
+            std::cerr << std::format("Port {}: error serving client: {}\n", getPort(), e.what());
+        }
+        catch (...)
+        {
+            std::cerr << std::format("Port {}: unknown error serving client\n", getPort());
+        }
+
+        connected_ = false;
+        clientFd_ = -1;
+        close(fd);
+
+        std::cout << std::format("Port {}: client disconnected\n", getPort());
+    }
+
+    // A client accepted just as the server stopped.
+    if (replacement_ >= 0)
+    {
+        close(replacement_);
+        replacement_ = -1;
+    }
 }
 
-inline void TCPServer::setErrorMessageCallback(std::function<void(std::string)> callback)
+
+/*
+ * Wait up to 200 ms for a client. Returns its socket, or -1 if none arrived.
+ */
+inline int SingleClientServer::waitForClient()
 {
-    errorMessageCallback_ = callback;
+    pollfd fds[2] = {
+        {listenFd_, POLLIN, 0},
+        {wakeFd(), POLLIN, 0},
+    };
+
+    if (poll(fds, 2, 200) < 0)
+    {
+        if (errno == EINTR)
+            return -1;
+
+        throw std::runtime_error(std::format("poll failed: {}", std::strerror(errno)));
+    }
+
+    if (fds[1].revents & POLLIN)
+        drainWake();
+
+    if (fds[0].revents & POLLIN)
+        return acceptClient(listenFd_);
+
+    return -1;
 }
 
-inline std::function<void(std::string)> TCPServer::getErrorMessageCallback()
-{
-    return errorMessageCallback_;
-}
 
-inline bool TCPServer::connected()
+inline SingleClientServer::ClientEvents SingleClientServer::pollClient(short clientEvents, int timeoutMs)
 {
-    return connected_;
+    pollfd fds[3] = {
+        {clientFd_, static_cast<short>(clientEvents | POLLRDHUP), 0},
+        {wakeFd(), POLLIN, 0},
+        {listenFd_, POLLIN, 0},
+    };
+
+    ClientEvents events;
+
+    if (poll(fds, 3, timeoutMs) < 0)
+    {
+        if (errno == EINTR)
+            return events;
+
+        throw std::runtime_error(std::format("poll failed: {}", std::strerror(errno)));
+    }
+
+    if (fds[1].revents & POLLIN)
+        drainWake();
+
+    // Newest client wins.
+    if (fds[2].revents & POLLIN)
+    {
+        const int fd = acceptClient(listenFd_);
+
+        if (fd >= 0)
+        {
+            if (replacement_ >= 0)
+                close(replacement_);
+
+            replacement_ = fd;
+            events.ended = true;
+
+            std::cout << std::format("Port {}: client replaced by the new connection\n", getPort());
+            return events;
+        }
+    }
+
+    events.client = fds[0].revents;
+
+    // A hang-up or error ends the connection. A half-close with bytes still to read waits until
+    // they have been read.
+    const bool failed = events.client & (POLLERR | POLLHUP | POLLNVAL);
+    const bool closed = (events.client & POLLRDHUP) && !(events.client & POLLIN);
+
+    if (failed || closed)
+        events.ended = true;
+
+    return events;
 }
 
 
@@ -297,22 +530,23 @@ inline bool TCPServer::connected()
  */
 
 
-class ControlServer : public TCPServer
+class ControlServer : public SingleClientServer
 {
 public:
 
-    using TCPServer::TCPServer;
+    explicit ControlServer(int port) : SingleClientServer(port, true) {}
     ~ControlServer() override;
 
-    void mainLoop() override;
     void setExposureCallback(std::function<std::string(int64_t)> callback);
     void setGainCallback(std::function<std::string(float)> callback);
     void setCaptureCallback(std::function<std::string(uint64_t)> callback);
     void setStatusCallback(std::function<std::string()> callback);
     void setResponseCallback(std::function<void(std::string)> callback);
 
-
 private:
+
+    void mainLoop() override;
+    void handleCommand(ssize_t n);
 
     template <class Callback>
     static std::string replyFrom(const char* command, Callback&& callback);
@@ -348,7 +582,7 @@ private:
 
 inline ControlServer::~ControlServer()
 {
-    TCPServer::stop();
+    stop();
 }
 
 
@@ -401,106 +635,31 @@ inline void ControlServer::setResponseCallback(std::function<void(std::string)> 
 
 inline void ControlServer::mainLoop()
 {
-    ssize_t n;
+    while (running_)
+    {
+        const ClientEvents events = pollClient(POLLIN, 200);
 
-    while (running_) {
-        struct pollfd pfd{};
-        pfd.fd = getClientFd();
-        pfd.events = POLLIN;
-
-        int ret = poll(&pfd, 1, 100); // 100 ms timeout
-
-        if (!running_)
+        if (events.ended)
             break;
 
-        if (ret < 0) {
-            if (errno == EINTR)
+        if (!(events.client & POLLIN))
+            continue;
+
+        const ssize_t n = read(getClientFd(), buffer, sizeof(buffer));
+
+        // The client closed the connection.
+        if (n == 0)
+            break;
+
+        if (n < 0)
+        {
+            if (errno == EINTR || errno == EAGAIN)
                 continue;
 
-            // Handle error
-            break;
+            throw std::runtime_error(std::format("read failed: {}", std::strerror(errno)));
         }
 
-        if (ret == 0)
-            continue; // timeout; check running_ again
-
-        if (pfd.revents & POLLIN) {
-            n = read(getClientFd(), buffer, sizeof(buffer));
-
-            if (n <= 0)
-                break;
-
-            int message_type = buffer[0];
-
-            std::string response;
-
-            switch (message_type)
-            {
-            case ControlMessageType::STATUS:
-                response = replyFrom("STATUS", [&] { return statusCallback_(); });
-                break;
-
-            case ControlMessageType::CAPTURE:
-                if (n==9)
-                {
-                    uint64_t value = 0;
-                    std::memcpy(&value, &buffer[1], sizeof(value));
-                    response = replyFrom("CAPTURE", [&] { return captureCallback_(value); });
-                } else
-                {
-                    response = "Malformed capture id, expected 8 bytes";
-                }
-                break;
-
-            case ControlMessageType::SET_EXPOSURE:
-                if (n == 9)
-                {
-                    int64_t value = 0;
-                    std::memcpy(&value, &buffer[1], sizeof(value));
-                    response = replyFrom("SET_EXPOSURE", [&] { return exposureCallback_(value); });
-                } else
-                {
-                    response = "Malformed exposure time, expected 8 bytes";
-                }
-                break;
-
-            case ControlMessageType::SET_GAIN:
-                if (n == 5)
-                {
-                    float value = 0;
-                    std::memcpy(&value, &buffer[1], sizeof(value));
-                    response = replyFrom("SET_GAIN", [&] { return gainCallback_(value); });
-                } else
-                {
-                    response = "Malformed gain, expected 5 bytes";
-                }
-
-
-                break;
-
-            default:
-                response = "Unknown Command";
-            }
-
-            std::cout << response << std::endl;
-
-            // A failure to pass the reply on is logged; the control connection carries on.
-            try
-            {
-                responseCallback_(response);
-            }
-            catch (const std::exception& e)
-            {
-                std::cerr << "Error passing on reply: " << e.what() << std::endl;
-            }
-            catch (...)
-            {
-                std::cerr << "Error passing on reply: unknown exception" << std::endl;
-            }
-
-        }
-
-
+        handleCommand(n);
     }
 
     std::cout << "ControlServer mainLoop exited" << std::endl;
@@ -508,102 +667,407 @@ inline void ControlServer::mainLoop()
 
 
 /*
- * Send servers: a queue of items sent to the client by the worker thread
+ * Decode the command in the first n bytes of buffer, run it, and pass the reply on.
+ */
+inline void ControlServer::handleCommand(ssize_t n)
+{
+    int message_type = buffer[0];
+
+    std::string response;
+
+    switch (message_type)
+    {
+    case ControlMessageType::STATUS:
+        response = replyFrom("STATUS", [&] { return statusCallback_(); });
+        break;
+
+    case ControlMessageType::CAPTURE:
+        if (n == 9)
+        {
+            uint64_t value = 0;
+            std::memcpy(&value, &buffer[1], sizeof(value));
+            response = replyFrom("CAPTURE", [&] { return captureCallback_(value); });
+        } else
+        {
+            response = "Malformed capture id, expected 8 bytes";
+        }
+        break;
+
+    case ControlMessageType::SET_EXPOSURE:
+        if (n == 9)
+        {
+            int64_t value = 0;
+            std::memcpy(&value, &buffer[1], sizeof(value));
+            response = replyFrom("SET_EXPOSURE", [&] { return exposureCallback_(value); });
+        } else
+        {
+            response = "Malformed exposure time, expected 8 bytes";
+        }
+        break;
+
+    case ControlMessageType::SET_GAIN:
+        if (n == 5)
+        {
+            float value = 0;
+            std::memcpy(&value, &buffer[1], sizeof(value));
+            response = replyFrom("SET_GAIN", [&] { return gainCallback_(value); });
+        } else
+        {
+            response = "Malformed gain, expected 5 bytes";
+        }
+        break;
+
+    default:
+        response = "Unknown Command";
+    }
+
+    std::cout << response << std::endl;
+
+    // A failure to pass the reply on is logged; the control connection carries on.
+    try
+    {
+        responseCallback_(response);
+    }
+    catch (const std::exception& e)
+    {
+        std::cerr << "Error passing on reply: " << e.what() << std::endl;
+    }
+    catch (...)
+    {
+        std::cerr << "Error passing on reply: unknown exception" << std::endl;
+    }
+}
+
+
+/*
+ * Send server: a single client, sent a queue of items by the worker thread. Used for the data port.
+ *
+ * Items wait in the queue while no client is connected. Nothing is expected from the client yet
+ * (acknowledgements arrive in stage 8), so bytes from it end the connection: it closed or broke protocol.
  */
 
 
 template <class T>
-class SendServer : public TCPServer
+class SendServer : public SingleClientServer
 {
-private:
-
-    std::queue<T> dataQueue;
-    std::mutex mtxSend_;
-    std::condition_variable cvSend_;
-
-
 public:
-    SendServer(int port) : TCPServer(port) {};
+
+    SendServer(int port, bool noDelay) : SingleClientServer(port, noDelay) {}
 
     ~SendServer() override
     {
-        SendServer::stop();
+        stop();
     }
 
-    void send(T data)
+    // Any thread: queue an item for the client.
+    void send(T item)
     {
-        dataQueue.push(data);
-        cvSend_.notify_one();
+        {
+            std::lock_guard lock(queueMutex_);
+            queue_.push_back(std::move(item));
+        }
+
+        wake();
     }
 
-    virtual void sendFunction(T data) {}
+protected:
+
+    // Worker thread: send one item. Returns false if the connection has ended (a write failed, or
+    // the client went or was replaced). A failed write must end the connection, never be ignored.
+    virtual bool sendFunction(T item) = 0;
+
+private:
 
     void mainLoop() override
     {
-
         while (running_)
         {
+            // Send everything queued.
+            while (std::optional<T> item = take())
             {
-                std::unique_lock<std::mutex> lock(mtxSend_);
-                cvSend_.wait_for(lock, std::chrono::milliseconds(200));
+                if (!sendFunction(std::move(*item)))
+                    return;
             }
 
-            if (!running_)
-            {
-                break;
-            }
+            // Wait for more to send, or for the connection to end.
+            const ClientEvents events = pollClient(POLLIN, 200);
 
-            while (!dataQueue.empty())
-            {
-                T request = dataQueue.front();
-                dataQueue.pop();
-                sendFunction(request);
-            }
+            if (events.ended || (events.client & POLLIN))
+                return;
         }
     }
 
-
-    void stop() override
+    std::optional<T> take()
     {
-        std::thread* worker = getWorkerThread();
+        std::lock_guard lock(queueMutex_);
 
-        // Already stopped, for example by a derived class's destructor.
-        if (!worker->joinable()) {
-            return;
-        }
+        if (queue_.empty())
+            return std::nullopt;
 
-        std::cout << std::format("Stopping TCP Server on {}\n", getPort());
+        T item = std::move(queue_.front());
+        queue_.pop_front();
 
-        running_ = false;
-        cvSend_.notify_one();
-
-        worker->join();
+        return item;
     }
 
+    std::mutex queueMutex_;
+    std::deque<T> queue_;
 };
 
-class MessageServer : public SendServer<std::string>
+
+/*
+ * Message server: every message goes to every connected client, in the same order.
+ *
+ * Up to MAX_CLIENTS listen at once; a new connection beyond that closes the oldest. Each client has
+ * its own queue and is written to without blocking, so a slow client never holds up the others.
+ * A client is dropped, without affecting the others, if:
+ *  - its queue grows past MAX_QUEUED_MESSAGES,
+ *  - it has messages waiting but makes no progress for SEND_TIMEOUT,
+ *  - a write to it fails, or
+ *  - it sends anything: clients only listen, so readable means it closed or broke protocol.
+ * Messages are not kept for clients that aren't connected.
+ */
+
+
+class MessageServer : public TCPServer
 {
 public:
-    MessageServer(int port) : SendServer(port) {};
+
+    static constexpr size_t MAX_CLIENTS = 8;
+    static constexpr size_t MAX_QUEUED_MESSAGES = 1000;
+
+    explicit MessageServer(int port) : TCPServer(port, true) {}
 
     ~MessageServer() override
     {
-        SendServer::stop();
+        stop();
     }
 
-    void sendFunction(std::string data) override
+    // Any thread: queue a message for every connected client.
+    void send(std::string message);
+
+    size_t clientCount() const;
+
+private:
+
+    struct Client
     {
-        try
+        int fd;
+        std::deque<std::string> queue;
+        size_t sent = 0;     // bytes of queue.front() already written
+        bool overflowed = false;
+        std::chrono::steady_clock::time_point lastProgress;
+    };
+
+    void serve(int listen_fd) override;
+    void serviceClients(const std::vector<pollfd>& fds);
+    void addClient(int fd);
+    void dropClient(size_t index, const char* reason);
+    void closeAllClients();
+    static bool writeQueued(Client& client);
+
+    std::mutex mutex_;
+    std::vector<Client> clients_;   // oldest first. Fds are only used by the worker thread.
+    std::atomic<size_t> clientCount_{0};
+};
+
+
+inline void MessageServer::send(std::string message)
+{
+    {
+        std::lock_guard lock(mutex_);
+
+        for (Client& client : clients_)
         {
-            write_all(getClientFd(), data);
-        }
-        catch (const std::runtime_error e)
-        {
-            std::cerr << e.what() << '\n';
+            if (client.queue.size() >= MAX_QUEUED_MESSAGES)
+            {
+                client.overflowed = true;
+                continue;
+            }
+
+            // The send timeout counts from when a client first has something waiting.
+            if (client.queue.empty())
+                client.lastProgress = std::chrono::steady_clock::now();
+
+            client.queue.push_back(message);
         }
     }
-};
+
+    wake();
+}
+
+
+inline size_t MessageServer::clientCount() const
+{
+    return clientCount_;
+}
+
+
+inline void MessageServer::serve(int listen_fd)
+{
+    std::vector<pollfd> fds;
+
+    try
+    {
+        while (running_)
+        {
+            // Watch the listening socket, the wake-up, and each client: for it closing, and for
+            // room to write while it has messages waiting.
+            fds.clear();
+            fds.push_back({listen_fd, POLLIN, 0});
+            fds.push_back({wakeFd(), POLLIN, 0});
+
+            {
+                std::lock_guard lock(mutex_);
+
+                for (const Client& client : clients_)
+                {
+                    const short writable = client.queue.empty() ? 0 : POLLOUT;
+                    fds.push_back({client.fd, static_cast<short>(POLLIN | POLLRDHUP | writable), 0});
+                }
+            }
+
+            if (poll(fds.data(), fds.size(), 200) < 0)
+            {
+                if (errno == EINTR)
+                    continue;
+
+                throw std::runtime_error(std::format("poll failed: {}", std::strerror(errno)));
+            }
+
+            if (fds[1].revents & POLLIN)
+                drainWake();
+
+            serviceClients(fds);
+
+            if (fds[0].revents & POLLIN)
+            {
+                const int fd = acceptClient(listen_fd);
+
+                if (fd >= 0)
+                    addClient(fd);
+            }
+        }
+    }
+    catch (...)
+    {
+        closeAllClients();
+        throw;
+    }
+
+    closeAllClients();
+}
+
+
+/*
+ * Write to, or drop, each client. fds holds the poll results, with the clients from index 2 in the
+ * same order as clients_ (only this thread adds or removes clients).
+ */
+inline void MessageServer::serviceClients(const std::vector<pollfd>& fds)
+{
+    std::lock_guard lock(mutex_);
+
+    const auto now = std::chrono::steady_clock::now();
+
+    // Backwards, so dropping a client doesn't move the ones still to be checked.
+    for (size_t i = clients_.size(); i-- > 0;)
+    {
+        Client& client = clients_[i];
+        const short events = fds[i + 2].revents;
+
+        if (events & (POLLIN | POLLRDHUP | POLLERR | POLLHUP | POLLNVAL))
+        {
+            dropClient(i, "closed the connection");
+            continue;
+        }
+
+        if (client.overflowed)
+        {
+            dropClient(i, "fell too far behind");
+            continue;
+        }
+
+        if ((events & POLLOUT) && !writeQueued(client))
+        {
+            dropClient(i, "write failed");
+            continue;
+        }
+
+        if (!client.queue.empty() && now - client.lastProgress > SEND_TIMEOUT)
+            dropClient(i, "stopped reading");
+    }
+}
+
+
+inline void MessageServer::addClient(int fd)
+{
+    std::lock_guard lock(mutex_);
+
+    if (clients_.size() >= MAX_CLIENTS)
+        dropClient(0, "replaced by a new connection (client limit reached)");
+
+    clients_.push_back(Client{fd});
+
+    clientCount_ = clients_.size();
+    connected_ = true;
+}
+
+
+// Call with mutex_ held.
+inline void MessageServer::dropClient(size_t index, const char* reason)
+{
+    std::cout << std::format("Port {}: message client dropped: {}\n", getPort(), reason);
+
+    close(clients_[index].fd);
+    clients_.erase(clients_.begin() + static_cast<std::ptrdiff_t>(index));
+
+    clientCount_ = clients_.size();
+    connected_ = !clients_.empty();
+}
+
+
+inline void MessageServer::closeAllClients()
+{
+    std::lock_guard lock(mutex_);
+
+    for (const Client& client : clients_)
+        close(client.fd);
+
+    clients_.clear();
+
+    clientCount_ = 0;
+    connected_ = false;
+}
+
+
+/*
+ * Write as much of the client's queue as its socket takes without blocking. Returns false if a
+ * write failed.
+ */
+inline bool MessageServer::writeQueued(Client& client)
+{
+    while (!client.queue.empty())
+    {
+        const std::string& front = client.queue.front();
+
+        const ssize_t n = ::send(client.fd, front.data() + client.sent, front.size() - client.sent,
+                                 MSG_NOSIGNAL | MSG_DONTWAIT);
+
+        if (n < 0)
+            return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR;
+
+        client.sent += static_cast<size_t>(n);
+        client.lastProgress = std::chrono::steady_clock::now();
+
+        if (client.sent == front.size())
+        {
+            client.queue.pop_front();
+            client.sent = 0;
+        }
+    }
+
+    return true;
+}
 
 
 #endif //SERVER_SERVERS_H
