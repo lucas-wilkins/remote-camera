@@ -10,7 +10,7 @@
 #include "check.h"
 #include "loopback.h"
 #include "servers.h"
-#include "string_send_server.h"
+#include "string_frame_server.h"
 
 
 TEST(tcp_server_port_reused_straight_after_stop)
@@ -66,7 +66,7 @@ std::chrono::milliseconds time_stop(Server& server)
 TEST(tcp_server_stop_without_client_is_quick)
 {
     ControlServer control(free_port());
-    StringSendServer data(free_port());
+    StringFrameServer data(free_port());
     MessageServer messages(free_port());
 
     CHECK(time_stop(control) < std::chrono::seconds(1));

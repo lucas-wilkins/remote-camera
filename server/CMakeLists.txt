@@ -43,6 +43,7 @@ add_executable(server
         rc_utils.h
         constants.h
         servers.h
+        pending_frames.h
         serialisation.h
 )
 
@@ -115,8 +116,9 @@ find_package(Threads REQUIRED)
 add_executable(server_tests
         tests/main.cpp
         tests/test_control_server.cpp
+        tests/test_frame_send_server.cpp
         tests/test_message_server.cpp
-        tests/test_send_server.cpp
+        tests/test_pending_frames.cpp
         tests/test_tcp_server.cpp
         rc_utils.cpp
 )

@@ -1,5 +1,6 @@
 //
 // Minimal test runner: TEST(name) defines and registers a test, CHECK and CHECK_EQ fail it.
+// CHECK_EQ copies both values, so a value read from a temporary is safe to compare.
 // tests/main.cpp runs every registered test.
 //
 
@@ -71,8 +72,8 @@ struct Registrar
 #define CHECK_EQ(actual, expected) \
     do \
     { \
-        const auto& actual_ = (actual); \
-        const auto& expected_ = (expected); \
+        const auto actual_ = (actual); \
+        const auto expected_ = (expected); \
         \
         if (!(actual_ == expected_)) \
             check::fail(__FILE__, __LINE__, \

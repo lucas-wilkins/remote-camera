@@ -12,6 +12,13 @@ Stage 5 checks (check 4, turning the client machine's network off, needs a secon
   2. A second listener on the message port receives the messages too.
   3. The data client is killed while a frame is being sent; after reconnecting, a capture works.
 
+Stage 6 checks:
+  1. 3 frames are captured with the data client disconnected; once it connects, all 3 arrive, in order.
+  2. The data client is killed part way through a frame; after reconnecting, that frame arrives again, whole.
+  3. Captures with no data client go on until refused; after reconnecting, everything arrives and every
+     buffer is free again.
+  4. 200 captures in a row leave every buffer free: nothing leaks.
+
 Speaks today's protocol: commands are a type byte plus raw value bytes, replies arrive as plain text
 on the message port, and each frame is a 32-byte header ("<IQIqq") followed by bytesused bytes.
 """
@@ -19,6 +26,7 @@ on the message port, and each frame is a 32-byte header ("<IQIqq") followed by b
 from __future__ import annotations
 
 import argparse
+import re
 import signal
 import socket
 import struct
@@ -442,6 +450,213 @@ def killed_mid_frame_check(session: Session) -> Result:
     return Result(name, True, f"frame {received.image_id} received in full ({received.bytesused} bytes)")
 
 
+# Stage 6
+
+
+BUFFERS = re.compile(r"Buffers: (\d+) capturing, (\d+) ready, (\d+) in flight, (\d+) free \(of (\d+)\)")
+
+
+@dataclass
+class BufferCounts:
+    capturing: int
+    ready: int
+    in_flight: int
+    free: int
+    total: int
+
+
+def buffer_counts(session: Session) -> BufferCounts:
+    """Ask for STATUS and read the buffer counts from it."""
+
+    for _ in range(5):
+        match = BUFFERS.search(session.status())
+
+        if match:
+            return BufferCounts(*(int(group) for group in match.groups()))
+
+    raise ConnectionError("no STATUS reply with buffer counts")
+
+
+def capture_reply(session: Session, cookie: int) -> str:
+    """Capture, and return the server's reply to it."""
+
+    drain(session.message)
+    session.capture(cookie)
+
+    text = ""
+    deadline = time.monotonic() + REPLY_TIMEOUT
+
+    while "capture" not in text.lower() and time.monotonic() < deadline:
+        session.message.settimeout(max(0.1, deadline - time.monotonic()))
+
+        try:
+            text += session.message.recv(4096).decode(errors="replace")
+
+        except socket.timeout:
+            break
+
+        finally:
+            session.message.settimeout(REPLY_TIMEOUT)
+
+    return text
+
+
+def receive_in_order(session: Session, cookies: list[int]) -> list[int]:
+    """Receive one whole frame per cookie, and return the image IDs in the order they arrived."""
+
+    session.data.settimeout(FRAME_TIMEOUT)
+
+    try:
+        received: list[int] = []
+
+        for _ in cookies:
+            header = FrameHeader(*FRAME_HEADER.unpack(recv_exact(session.data, FRAME_HEADER.size)))
+            recv_exact(session.data, header.bytesused)
+
+            received.append(header.image_id)
+
+        return received
+
+    finally:
+        session.data.settimeout(REPLY_TIMEOUT)
+
+
+def held_until_connected_check(session: Session) -> Result:
+    """Capture with no data client, then connect one."""
+
+    name = "6.1 frames captured with no data client arrive, in order, once it connects"
+    cookies = [601, 602, 603]
+
+    session.data.close()
+    time.sleep(SETTLE)
+
+    for cookie in cookies:
+        reply = capture_reply(session, cookie)
+
+        if "refused" in reply.lower():
+            return Result(name, False, f"capture {cookie} refused: {reply.strip()}")
+
+    session.data = connect(DATA_PORT, REPLY_TIMEOUT)
+    received = receive_in_order(session, cookies)
+
+    if received != cookies:
+        return Result(name, False, f"expected {cookies}, received {received}")
+
+    return Result(name, True, f"received {received}")
+
+
+def resent_after_kill_check(session: Session) -> Result:
+    """Kill the data client part way through a frame, reconnect, and check that frame comes again first."""
+
+    name = "6.2 a frame cut off by a killed data client arrives again, whole"
+
+    session.capture(611)
+
+    session.data.settimeout(FRAME_TIMEOUT)
+    header = FrameHeader(*FRAME_HEADER.unpack(recv_exact(session.data, FRAME_HEADER.size)))
+    recv_exact(session.data, min(1024 * 1024, header.bytesused // 2))
+
+    close_abruptly(session.data)
+
+    session.data = connect(DATA_PORT, REPLY_TIMEOUT)
+    received = receive_in_order(session, [611])
+
+    if received != [611]:
+        return Result(name, False, f"expected frame 611 first, received {received}")
+
+    return Result(name, True, f"frame 611 received in full ({header.bytesused} bytes)")
+
+
+def refused_when_full_check(session: Session) -> Result:
+    """Capture with no data client until refused, then reconnect and collect everything."""
+
+    name = "6.3 captures refused once every buffer is full; all delivered after reconnecting"
+
+    session.data.close()
+    time.sleep(SETTLE)
+
+    accepted: list[int] = []
+    refusal = ""
+
+    for cookie in range(620, 660):
+        reply = capture_reply(session, cookie)
+
+        if "refused" in reply.lower():
+            refusal = reply.strip()
+            break
+
+        accepted.append(cookie)
+
+    if not refusal:
+        return Result(name, False, f"{len(accepted)} captures accepted and none refused")
+
+    full = buffer_counts(session)
+
+    session.data = connect(DATA_PORT, REPLY_TIMEOUT)
+    received = receive_in_order(session, accepted)
+
+    time.sleep(SETTLE)
+    after = buffer_counts(session)
+
+    if received != accepted:
+        return Result(name, False, f"expected {accepted}, received {received}")
+
+    if full.free != 0 or after.free != after.total:
+        return Result(name, False, f"when refused: {full.free} free; after delivery: {after.free} of {after.total} free")
+
+    return Result(name, True, f"refused after {len(accepted)} ('{refusal}'); all received; {after.free} of "
+                              f"{after.total} buffers free again")
+
+
+def no_leak_check(session: Session) -> Result:
+    """200 captures, each received before the next, then check every buffer is free."""
+
+    name = "6.4 200 captures in a row leave every buffer free"
+
+    for cookie in range(1000, 1200):
+        session.capture(cookie)
+        session.receive_frame(cookie)
+
+    time.sleep(SETTLE)
+    counts = buffer_counts(session)
+
+    if counts.free != counts.total:
+        return Result(name, False, f"{counts.free} of {counts.total} buffers free ({counts})")
+
+    return Result(name, True, f"all {counts.total} buffers free")
+
+
+def run_stage6(binary: Path, log_dir: Path) -> list[Result]:
+    results: list[Result] = []
+    server: Server | None = None
+
+    try:
+        started, server, session = start_check("6 start", binary, log_dir / "pi_check_stage6.log")
+        results.append(started)
+
+        if session is None:
+            return results
+
+        for check in (held_until_connected_check, resent_after_kill_check, refused_when_full_check, no_leak_check):
+            try:
+                results.append(check(session))
+
+            except (OSError, ConnectionError, struct.error) as error:
+                results.append(Result(f"6 {check.__name__}", False, f"{type(error).__name__}: {error}"))
+
+        results.append(stop_check("6 SIGTERM shutdown", server, session, signal.SIGTERM, "SIGTERM"))
+
+        return results
+
+    except OSError as error:
+        results.append(Result("6 unexpected network error", False, str(error)))
+        return results
+
+    finally:
+        if server is not None:
+            server.kill()
+
+
 def run_stage5(binary: Path, log_dir: Path) -> list[Result]:
     results: list[Result] = []
     server: Server | None = None
@@ -477,7 +692,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--server", type=Path, default=Path("server/build/server"), help="the server binary")
     parser.add_argument("--logs", type=Path, default=Path("/tmp"), help="folder for the server's log files")
-    parser.add_argument("--stage", choices=["4", "5", "all"], default="all", help="which stage's checks to run")
+    parser.add_argument("--stage", choices=["4", "5", "6", "all"], default="all", help="which stage's checks to run")
     args = parser.parse_args()
 
     if not args.server.is_file():
@@ -496,6 +711,9 @@ def main() -> int:
 
     if args.stage in ("5", "all"):
         results += run_stage5(args.server, args.logs)
+
+    if args.stage in ("6", "all"):
+        results += run_stage6(args.server, args.logs)
 
     print()
     for result in results:

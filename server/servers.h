@@ -33,6 +33,7 @@
 #include <vector>
 
 #include "constants.h"
+#include "pending_frames.h"
 #include "rc_utils.h"
 
 
@@ -740,56 +741,76 @@ inline void ControlServer::handleCommand(ssize_t n)
 
 
 /*
- * Send server: a single client, sent a queue of items by the worker thread. Used for the data port.
+ * Frame send server: the data port. A single client is sent the frames in a PendingFrames list,
+ * one at a time, oldest first.
  *
- * Items wait in the queue while no client is connected. Nothing is expected from the client yet
- * (acknowledgements arrive in stage 8), so bytes from it end the connection: it closed or broke protocol.
+ * Frames wait in the list while no client is connected. A frame is delivered once it has been fully
+ * written (acknowledgements arrive in stage 8); if the connection ends part way through, the frame
+ * goes back to Ready and is sent again, from its start, to the next client. Nothing is expected from
+ * the client yet, so bytes from it end the connection: it closed or broke protocol.
  */
 
 
-template <class T>
-class SendServer : public SingleClientServer
+template <class Handle>
+class FrameSendServer : public SingleClientServer
 {
 public:
 
-    SendServer(int port, bool noDelay) : SingleClientServer(port, noDelay) {}
+    using Frames = PendingFrames<Handle>;
+    using Frame = typename Frames::Frame;
 
-    ~SendServer() override
+    FrameSendServer(int port, Frames& frames) : SingleClientServer(port, false), frames_(frames) {}
+
+    ~FrameSendServer() override
     {
         stop();
     }
 
-    // Any thread: queue an item for the client.
-    void send(T item)
+    // Any thread: a frame has become Ready, so the worker should look for something to send.
+    void frameReady()
     {
-        {
-            std::lock_guard lock(queueMutex_);
-            queue_.push_back(std::move(item));
-        }
-
         wake();
     }
 
 protected:
 
-    // Worker thread: send one item. Returns false if the connection has ended (a write failed, or
-    // the client went or was replaced). A failed write must end the connection, never be ignored.
-    virtual bool sendFunction(T item) = 0;
+    // Worker thread: write one whole frame. Returns false if the connection has ended (a write
+    // failed, or the client went). A failed write must end the connection, never be ignored.
+    virtual bool sendFrame(const Frame& frame) = 0;
 
 private:
 
     void mainLoop() override
     {
+        // However the connection ends, a frame cut off part way is sent again later.
+        struct ResetInFlight
+        {
+            Frames& frames;
+
+            ~ResetInFlight()
+            {
+                frames.resetInFlight();
+            }
+        } reset{frames_};
+
         while (running_)
         {
-            // Send everything queued.
-            while (std::optional<T> item = take())
+
+            // Send every Ready frame, one at a time, oldest first.
+            while (running_)
             {
-                if (!sendFunction(std::move(*item)))
+                const std::optional<Frame> frame = frames_.startSend();
+
+                if (!frame)
+                    break;
+
+                if (!sendFrame(*frame))
                     return;
+
+                frames_.release();
             }
 
-            // Wait for more to send, or for the connection to end.
+            // Wait for a frame to become Ready, or for the connection to end.
             const ClientEvents events = pollClient(POLLIN, 200);
 
             if (events.ended || (events.client & POLLIN))
@@ -797,21 +818,7 @@ private:
         }
     }
 
-    std::optional<T> take()
-    {
-        std::lock_guard lock(queueMutex_);
-
-        if (queue_.empty())
-            return std::nullopt;
-
-        T item = std::move(queue_.front());
-        queue_.pop_front();
-
-        return item;
-    }
-
-    std::mutex queueMutex_;
-    std::deque<T> queue_;
+    Frames& frames_;
 };
 
 

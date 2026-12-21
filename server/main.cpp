@@ -8,27 +8,103 @@
 #include <fstream>
 #include <csignal>
 #include <sys/mman.h>
-#include <queue>
+#include <random>
 
 #include "lib/cxxopts.hpp"
 
 #include "constants.h"
+#include "pending_frames.h"
 #include "servers.h"
 #include "rc_utils.h"
 #include "serialisation.h"
 
-class DataServer : public SendServer<libcamera::Request*>
+/*
+ * The data port: sends each frame in the pending list, oldest first, as a header and the plane data
+ * straight from its camera buffer.
+ */
+class DataServer : public FrameSendServer<libcamera::Request*>
 {
 public:
-    DataServer(int port) : SendServer(port, false) {};
+
+    DataServer(int port, Frames& frames) : FrameSendServer(port, frames) {}
 
     ~DataServer() override
     {
         stop();
     }
 
-    std::mutex requestMutex;
-    std::queue<std::unique_ptr<libcamera::Request>> requests;
+protected:
+
+    /*
+     * Send one frame. Returns false if the connection ended: any failure part way through a frame
+     * leaves the client's stream unusable, so the connection is closed and the frame sent again later.
+     */
+    bool sendFrame(const Frame& frame) override
+    {
+        std::cout << std::format("Sending frame {} (image ID {})\n", frame.frame_seq, frame.image_id);
+
+        try
+        {
+            // Really should only ever be one buffer here, but a for loop works
+            for (const auto &[stream, buffer] : frame.handle->buffers())
+            {
+                const ImageDataHeader header = makeHeader(frame, *buffer);
+
+                write_all_bytes(getClientFd(), std::as_bytes(std::span{&header, 1}));
+
+                // Write the main data
+                for (const auto& plane : buffer->planes())
+                    sendPlane(plane);
+            }
+
+            return true;
+        }
+        catch (const std::exception& e)
+        {
+            std::cerr << "Error sending camera data: " << e.what() << '\n';
+        }
+        catch (...)
+        {
+            std::cerr << "Unknown error while sending camera data\n";
+        }
+
+        return false;
+    }
+
+private:
+
+    ImageDataHeader makeHeader(const Frame& frame, const libcamera::FrameBuffer& buffer) const
+    {
+        const libcamera::ControlList &metadata = frame.handle->metadata();
+        const libcamera::FrameMetadata &frameMetadata = buffer.metadata();
+
+        ImageDataHeader header;
+
+        // ID: the client's own value (truncated to the 32 bits today's header has room for)
+        header.image_id = frame.image_id;
+
+        // Bytes - should only be one plane in our case
+        header.bytesused = 0;
+        for (const libcamera::FrameMetadata::Plane& plane : frameMetadata.planes())
+            header.bytesused += plane.bytesused;
+
+        // Timestamp
+        header.timestamp = 0;
+        if (const auto value = metadata.get(libcamera::controls::FrameWallClock))
+            header.timestamp = *value;
+
+        // Frame duration
+        header.frameDuration = 0;
+        if (const auto value = metadata.get(libcamera::controls::FrameDuration))
+            header.frameDuration = *value;
+
+        // Exposure time
+        header.exposure = 0;
+        if (const auto value = metadata.get(libcamera::controls::ExposureTime))
+            header.exposure = *value;
+
+        return header;
+    }
 
     /*
      * Write one plane. Throws if the plane can't be mapped or the write fails.
@@ -53,7 +129,7 @@ public:
             map_offset);
 
         if (mapping == MAP_FAILED)
-            throw std::runtime_error("mmap failed");
+            throw std::runtime_error(std::format("mmap failed: {}", std::strerror(errno)));
 
         auto *data = static_cast<const std::byte *>(mapping) + delta;
 
@@ -68,91 +144,6 @@ public:
 
         munmap(mapping, map_length);
     }
-
-    /*
-     * Send one completed request. Returns false if the connection ended: any failure part way
-     * through a frame leaves the client's stream unusable, so the connection is closed.
-     */
-    bool sendFunction(libcamera::Request* data) override
-    {
-        std::cout << "Sending camera data\n";
-
-        bool connectionOpen = true;
-
-        try
-        {
-            // Really should only ever be one buffer here, but a for loop works
-            for (const auto &[stream, buffer] : data->buffers())
-            {
-                if (data->status() == libcamera::Request::RequestCancelled)
-                    return true;
-
-                const libcamera::ControlList &metadata = data->metadata();
-                const libcamera::FrameMetadata &frameMetadata = buffer->metadata();
-
-                ImageDataHeader header;
-
-                // ID
-                header.image_id = data->cookie();
-
-                // Bytes - should only be one plane in our case
-                header.bytesused = 0;
-                for (size_t i=0; i<buffer->planes().size(); i++)
-                {
-                    header.bytesused += frameMetadata.planes()[i].bytesused;
-                }
-
-                // Timestamp
-                if (metadata.contains(libcamera::controls::FrameWallClock.id()))
-                {
-                    header.timestamp = metadata.get(libcamera::controls::FrameWallClock).value();
-                } else
-                {
-                    header.timestamp = 0;
-                }
-
-                // Frame duration
-                if (metadata.contains(libcamera::controls::FrameDuration.id())) {
-                    header.frameDuration =
-                        metadata.get(libcamera::controls::FrameDuration).value();
-                } else
-                {
-                    header.frameDuration = 0;
-                }
-
-                // Exposure time
-                if (metadata.contains(libcamera::controls::ExposureTime.id())) {
-                    header.exposure =
-                        metadata.get(libcamera::controls::ExposureTime).value();
-
-                } else
-                {
-                    header.exposure = 0;
-                }
-
-                write_all_bytes(getClientFd(), std::as_bytes(std::span{&header, 1}));
-
-                // Write the main data
-                for (const auto& plane : buffer->planes())
-                    sendPlane(plane);
-            }
-
-        }
-        catch (const std::exception& e)
-        {
-            std::cerr << "Error sending camera data: " << e.what() << '\n';
-            connectionOpen = false;
-        }
-        catch (...)
-        {
-            std::cerr << "Unknown error while sending camera data\n";
-            connectionOpen = false;
-        }
-
-        requests.pop(); // Destroys item
-
-        return connectionOpen;
-    }
 };
 
 
@@ -161,25 +152,26 @@ class Main
 {
 public:
 
-
     int exposureTime = 10000;
     float analogueGain = 2.0f;
 
     libcamera::CameraManager cameraManager;
     std::shared_ptr<libcamera::Camera> camera;
 
-    ControlServer* controlServer;
-    MessageServer* messageServer;
-    DataServer* dataServer;
+    ControlServer* controlServer = nullptr;
+    MessageServer* messageServer = nullptr;
+    DataServer* dataServer = nullptr;
 
     std::unique_ptr<libcamera::FrameBufferAllocator> allocator;
-    const std::vector<std::unique_ptr<libcamera::FrameBuffer>> *buffers = nullptr;
-    libcamera::Stream* stream;
+    libcamera::Stream* stream = nullptr;
 
+    // One request per framebuffer, created once and reused for the whole run. Main owns them; the
+    // pending list only points at them.
+    std::vector<std::unique_ptr<libcamera::Request>> requests;
+    std::unique_ptr<PendingFrames<libcamera::Request*>> frames;
 
-    std::mutex bufferIndexMutex;
-    unsigned int bufferIndex = 0;
-    unsigned int bufferCount = 0;
+    // Set on the first shutdown signal: no more captures, while what is pending is delivered.
+    std::atomic<bool> draining{false};
 
     Main(int control_port, int message_port, int data_port)
     {
@@ -242,23 +234,17 @@ public:
             allocator =
                 std::make_unique<libcamera::FrameBufferAllocator>(camera);
 
-            allocator->allocate(stream);
+            if (allocator->allocate(stream) < 0)
+            {
+                throw std::runtime_error("Failed to allocate camera buffers");
+            }
 
-            buffers = &allocator->buffers(stream);
-
-            // camera->requestCompleted.connect([this](libcamera::Request* request)
-            // {
-            //     requestCallback(request);
-            // });
+            createRequests();
 
             camera->requestCompleted.connect(
                 this,
                 &Main::requestCallback
             );
-
-            std::cout << "Buffer Count: "
-                << cfg.bufferCount << '\n';
-            bufferCount = cfg.bufferCount;
 
             camera->start();
 
@@ -268,13 +254,13 @@ public:
 
             controlServer = new ControlServer(control_port);
             messageServer = new MessageServer(message_port);
-            dataServer = new DataServer(data_port);
+            dataServer = new DataServer(data_port, *frames);
 
 
             // Control server callbacks
-            controlServer->setCaptureCallback([this](uint64_t cookie)
+            controlServer->setCaptureCallback([this](uint64_t image_id)
             {
-                return captureCallback(cookie);
+                return captureCallback(image_id);
             });
 
             controlServer->setExposureCallback([this](int exposure)
@@ -309,33 +295,152 @@ public:
 
     ~Main()
     {
-        // Stop the camera first: completed requests call into the servers, so they must outlive it.
+        // No more captures, so nothing new reaches the camera.
+        delete controlServer;
+
+        // Stopping the camera cancels any request still in it; those completions run inside stop(),
+        // and they use the pending list and the message server, so both must still exist.
         camera->stop();
 
-        delete controlServer;
-        delete messageServer;
+        // The data worker may be reading a request's buffer, so it stops before they are freed.
         delete dataServer;
+        delete messageServer;
 
-        allocator.reset();    // destroy buffer allocator
+        // Requests before the buffers they point at, and the buffers before the camera is released.
+        requests.clear();
+        allocator.reset();
+
         camera->release();
-        camera.reset();       // release shared_ptr
+        camera.reset();
     }
 
-    // Runs on libcamera's thread. Nothing may escape it into libcamera.
+    /*
+     * One request per framebuffer, each with its buffer attached for good.
+     */
+    void createRequests()
+    {
+        const std::vector<std::unique_ptr<libcamera::FrameBuffer>>& buffers = allocator->buffers(stream);
+
+        std::vector<libcamera::Request*> handles;
+
+        for (const std::unique_ptr<libcamera::FrameBuffer>& buffer : buffers)
+        {
+            std::unique_ptr<libcamera::Request> request = camera->createRequest();
+
+            if (!request)
+                throw std::runtime_error("Failed to create a camera request");
+
+            if (request->addBuffer(stream, buffer.get()) < 0)
+                throw std::runtime_error("Failed to attach a buffer to a camera request");
+
+            handles.push_back(request.get());
+            requests.push_back(std::move(request));
+        }
+
+        std::cout << "Buffer Count: " << buffers.size() << '\n';
+
+        // frame_seq starts at a random value, so it won't repeat across server restarts in practice.
+        std::random_device random;
+        const uint64_t firstSeq = (uint64_t{random()} << 32) | random();
+
+        frames = std::make_unique<PendingFrames<libcamera::Request*>>(std::move(handles), firstSeq);
+    }
+
+    /*
+     * Wait until every pending frame has been delivered, or another shutdown signal arrives.
+     * Captures are refused from now on.
+     */
+    void drain(const sigset_t& signals)
+    {
+        draining = true;
+
+        size_t reported = SIZE_MAX;
+
+        while (!frames->empty())
+        {
+
+            // Progress, whenever the count changes.
+            const size_t remaining = frames->pending().size();
+
+            if (remaining != reported)
+            {
+                std::cout << std::format(
+                    "Waiting for {} frame(s) to be delivered (send the signal again to exit now)\n", remaining);
+
+                reported = remaining;
+            }
+
+            // A second signal forces the exit.
+            const timespec timeout{0, 200'000'000};
+
+            if (sigtimedwait(&signals, nullptr, &timeout) > 0)
+            {
+                logUndelivered();
+                return;
+            }
+        }
+
+        std::cout << "All frames delivered\n";
+    }
+
+    void logUndelivered()
+    {
+        const std::vector<PendingFrames<libcamera::Request*>::Frame> pending = frames->pending();
+
+        std::string ids;
+
+        for (const PendingFrames<libcamera::Request*>::Frame& frame : pending)
+            ids += std::format(" {}", frame.image_id);
+
+        std::cout << std::format("Forced exit: {} frame(s) not delivered, image IDs:{}\n", pending.size(), ids);
+    }
+
+    // Runs on libcamera's thread. No network I/O here, and nothing may escape into libcamera.
     void requestCallback(libcamera::Request* request)
     {
         try
         {
-            dataServer->send(request);
+            if (frameSucceeded(*request))
+            {
+                if (frames->markReady(request))
+                    dataServer->frameReady();
+
+                return;
+            }
+
+            // Cancelled or failed: no image to send. Its request goes straight back to the pool.
+            const std::optional<PendingFrames<libcamera::Request*>::Frame> frame = frames->discard(request);
+
+            if (frame)
+            {
+                messageServer->send(std::format(
+                    "ERROR: Frame for image ID {} failed in the camera ({}), it will not be sent",
+                    frame->image_id,
+                    request->status() == libcamera::Request::RequestCancelled ? "cancelled" : "frame error"));
+            }
         }
         catch (const std::exception& e)
         {
-            std::cerr << "Error queueing completed request: " << e.what() << '\n';
+            std::cerr << "Error handling completed request: " << e.what() << '\n';
         }
         catch (...)
         {
-            std::cerr << "Error queueing completed request: unknown exception\n";
+            std::cerr << "Error handling completed request: unknown exception\n";
         }
+    }
+
+    static bool frameSucceeded(const libcamera::Request& request)
+    {
+        if (request.status() != libcamera::Request::RequestComplete)
+            return false;
+
+        for (const auto &[stream, buffer] : request.buffers())
+        {
+            if (buffer->metadata().status != libcamera::FrameMetadata::FrameSuccess)
+                return false;
+        }
+
+        return true;
     }
 
     std::string exposureCallback(int exposure)
@@ -352,57 +457,64 @@ public:
 
     std::string statusCallback()
     {
-        return std::format("Buffers used: {}/{}\nExposure: {}us\nGain: {}",
-            dataServer->requests.size(),
-            bufferCount,
+        const PendingFrames<libcamera::Request*>::Counts counts = frames->counts();
+
+        return std::format(
+            "Buffers: {} capturing, {} ready, {} in flight, {} free (of {})\n"
+            "Data client: {}\nExposure: {}us\nGain: {}",
+            counts.capturing,
+            counts.ready,
+            counts.inFlight,
+            counts.free,
+            frames->capacity(),
+            dataServer->connected() ? "connected" : "not connected",
             exposureTime,
             analogueGain);
     }
 
-    std::string captureCallback(uint64_t cookie)
+    std::string captureCallback(uint64_t image_id)
     {
-        int index;
+        if (draining)
+            return "ERROR: Capture refused: draining for shutdown";
 
-        if (!dataServer->connected())
+        // Taking a free request and adding the frame to the pending list is one step.
+        const std::optional<PendingFrames<libcamera::Request*>::Frame> frame = frames->acquire(image_id);
+
+        if (!frame)
+            return std::format("ERROR: Capture refused: all {} camera buffers in use", frames->capacity());
+
+        libcamera::Request* request = frame->handle;
+
+        // The request is idle (it was on the free list), so it is safe to reset and requeue. If the
+        // camera doesn't take it, it goes straight back to the pool.
+        try
         {
-            return "ERROR: Failed to capture, no client connected on data port";
-        }
-
-        // Add a request to the queue
-        {
-            std::lock_guard lock(bufferIndexMutex);
-
-            if (dataServer->requests.size() >= bufferCount)
-            {
-                return"ERROR: Failed to capture, buffers all in use";
-            }
-
-            index = bufferIndex;
-
-            bufferIndex++;
-            bufferIndex %= bufferCount;
-
-        }
-
-
-        {
-            std::lock_guard lock(dataServer->requestMutex);
-            std::unique_ptr<libcamera::Request> request = camera->createRequest(cookie);
-
-            request->addBuffer(stream, (*buffers)[index].get());
+            request->reuse(libcamera::Request::ReuseBuffers);
 
             // Manual exposure settings
             request->controls().set(libcamera::controls::AeEnable, false);
             request->controls().set(libcamera::controls::ExposureTime, exposureTime);
             request->controls().set(libcamera::controls::AnalogueGain, analogueGain);
 
-            camera->queueRequest(request.get());
+            const int ret = camera->queueRequest(request);
 
-            dataServer->requests.push(std::move(request));
+            if (ret < 0)
+            {
+                frames->abandon(request);
+                return std::format("ERROR: Capture refused: the camera refused the request ({})", std::strerror(-ret));
+            }
+        }
+        catch (...)
+        {
+            frames->abandon(request);
+            throw;
         }
 
+        if (!dataServer->connected())
+            return "Capture requested (no data client connected; frame will be held)";
+
         return "Capture Requested\n";
-    };
+    }
 
 };
 
@@ -458,6 +570,9 @@ int main(int argc, char* argv[])
         sigwait(&set, &sig);
 
         std::cout << std::format("{} received, exiting ...\n", sig == SIGINT ? "Ctrl+C (SIGINT)" : "SIGTERM");
+
+        // Deliver what the server holds first; a second signal skips the wait.
+        main.drain(set);
 
     } catch (const std::runtime_error e)
     {
