@@ -1,0 +1,14 @@
+# Dot files and folders (editor settings, virtual environments, tool caches), except this file
+.*
+!.gitignore
+
+# Python caches
+__pycache__/
+
+# Build output
+server/build/
+server/build-wsl/
+server/cmake-build-*/
+
+# Saved test image
+client/image.bin
