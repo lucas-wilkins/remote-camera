@@ -23,6 +23,8 @@
 #include <string>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <cerrno>
+#include <chrono>
 
 #include "constants.h"
 #include "rc_utils.h"
@@ -31,6 +33,9 @@
 /*
  * TCP server base class
  *
+ * Each concrete server class stops its worker thread in its own destructor, by calling its own
+ * stop() explicitly. That way the worker never runs mainLoop() on a part of the object that has
+ * already been destroyed. ~TCPServer only stops what TCPServer itself owns, without a virtual call.
  */
 
 
@@ -38,7 +43,7 @@ class TCPServer
 {
 public:
     explicit TCPServer(int port);
-    ~TCPServer();
+    virtual ~TCPServer();
 
     virtual void mainLoop() = 0;
     bool connected();
@@ -56,6 +61,9 @@ private:
 
     void start();
     void run();
+    void serve();
+    int openListeningSocket();
+    void waitWhileRunning(std::chrono::milliseconds duration);
 
     int client_fd_ = -1;
 
@@ -84,7 +92,7 @@ inline TCPServer::TCPServer(int port)
 
 inline TCPServer::~TCPServer()
 {
-    stop();
+    TCPServer::stop();
 }
 
 inline std::thread* TCPServer::getWorkerThread()
@@ -102,66 +110,96 @@ inline void TCPServer::start() {
 }
 
 inline void TCPServer::stop() {
-    if (!running_) {
+
+    // Already stopped, for example by a derived class's destructor.
+    if (!worker_.joinable()) {
         return;
     }
-
-    // std::cout << "Stopping TCP Server on " << port_ << std::endl;
 
     running_ = false;
 
-    if (worker_.joinable()) {
-        std::cout << "Joining TCP server worker thread\n";
-        worker_.join();
-    }
+    std::cout << "Joining TCP server worker thread\n";
+    worker_.join();
 }
 
+/*
+ * The worker thread. Nothing escapes it: an error is logged, and after a short wait the
+ * server starts listening again.
+ */
 inline void TCPServer::run() {
-    std::cout << "Control server starting\n";
 
-    int server_fd = socket(AF_INET, SOCK_STREAM, 0);
+    std::cout << std::format("TCP server starting on port {}\n", port_);
+
+    while (running_)
+    {
+        try
+        {
+            serve();
+        }
+        catch (const std::exception& e)
+        {
+            std::cerr << std::format("Port {}: server error: {}. Restarting\n", port_, e.what());
+        }
+        catch (...)
+        {
+            std::cerr << std::format("Port {}: unknown server error. Restarting\n", port_);
+        }
+
+        // Only waits after an error: when stopping, running_ is already false.
+        waitWhileRunning(std::chrono::seconds(1));
+    }
+
+    std::cout << std::format("Server on port {} stopped\n", port_);
+}
+
+
+/*
+ * Listen, then serve one client at a time until the server is stopped.
+ */
+inline void TCPServer::serve() {
+
+    int server_fd = openListeningSocket();
+
     if (server_fd < 0) {
-        perror("socket");
-        return;
+        return; // stopped before the port could be opened
     }
 
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = INADDR_ANY;
-    addr.sin_port = htons(port_);
-
-    if (bind(server_fd, (sockaddr*)&addr, sizeof(addr)) < 0) {
-        perror("bind");
-        return;
-    }
-
-    if (listen(server_fd, 5) < 0) {
-        perror("listen");
-        return;
-    }
+    // Close the listening socket however this function ends, so the port can be bound again.
+    struct CloseOnExit
+    {
+        int fd;
+        ~CloseOnExit() { close(fd); }
+    } listening{server_fd};
 
     sockaddr_in client{};
-    socklen_t client_len = sizeof(client);
 
     while (running_)
     {
         std::osyncstream(std::cout) << "TCP server listening on port " << port_ << std::endl;
 
+        socklen_t client_len = sizeof(client);
         client_fd_ = accept(server_fd, (sockaddr*)&client, &client_len);
+
         if (client_fd_ < 0) {
             perror("accept");
             continue;
         }
-        connected_ = true;
 
+        connected_ = true;
         std::cout << "Client Connected\n";
 
+        // An error while serving this client ends its connection, not the server.
         try
         {
             mainLoop();
         }
-        catch (const std::exception& e) {
+        catch (const std::exception& e)
+        {
             std::cerr << "Error: " << e.what() << std::endl;
+        }
+        catch (...)
+        {
+            std::cerr << "Error: unknown exception while serving a client" << std::endl;
         }
 
         std::cout << "Client Disconnected\n";
@@ -169,8 +207,63 @@ inline void TCPServer::run() {
 
         close(client_fd_);
     }
+}
 
-    std::cout << "Server stopped\n";
+
+/*
+ * Open a socket listening on port_. On failure, log it and try again every 2 s.
+ * Returns -1 if the server is stopped first.
+ */
+inline int TCPServer::openListeningSocket() {
+
+    while (running_)
+    {
+        const char* step = "socket";
+        int fd = socket(AF_INET, SOCK_STREAM, 0);
+
+        if (fd >= 0)
+        {
+            // Lets a restarted server bind while connections from the last run are still closing.
+            int on = 1;
+            setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
+
+            sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            addr.sin_addr.s_addr = INADDR_ANY;
+            addr.sin_port = htons(port_);
+
+            step = "bind";
+            if (bind(fd, (sockaddr*)&addr, sizeof(addr)) == 0)
+            {
+                step = "listen";
+                if (listen(fd, 5) == 0)
+                    return fd;
+            }
+        }
+
+        const int error = errno;
+
+        if (fd >= 0)
+            close(fd);
+
+        std::cerr << std::format("Port {}: {} failed ({}), retrying in 2 s\n", port_, step, std::strerror(error));
+
+        waitWhileRunning(std::chrono::seconds(2));
+    }
+
+    return -1;
+}
+
+
+/*
+ * Sleep for up to duration, returning early once the server is stopped.
+ */
+inline void TCPServer::waitWhileRunning(std::chrono::milliseconds duration) {
+
+    const auto deadline = std::chrono::steady_clock::now() + duration;
+
+    while (running_ && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
 }
 
 inline int TCPServer::getClientFd()
@@ -209,6 +302,7 @@ class ControlServer : public TCPServer
 public:
 
     using TCPServer::TCPServer;
+    ~ControlServer() override;
 
     void mainLoop() override;
     void setExposureCallback(std::function<std::string(int64_t)> callback);
@@ -219,6 +313,9 @@ public:
 
 
 private:
+
+    template <class Callback>
+    static std::string replyFrom(const char* command, Callback&& callback);
 
     char buffer[1024];
 
@@ -247,6 +344,33 @@ private:
         return;
     };
 };
+
+
+inline ControlServer::~ControlServer()
+{
+    TCPServer::stop();
+}
+
+
+/*
+ * Run a command's callback. If it throws, the reply is an error instead, and the server carries on.
+ */
+template <class Callback>
+std::string ControlServer::replyFrom(const char* command, Callback&& callback)
+{
+    try
+    {
+        return callback();
+    }
+    catch (const std::exception& e)
+    {
+        return std::format("ERROR: {} failed: {}", command, e.what());
+    }
+    catch (...)
+    {
+        return std::format("ERROR: {} failed", command);
+    }
+}
 
 
 inline void ControlServer::setExposureCallback(std::function<std::string(int64_t)> callback)
@@ -313,7 +437,7 @@ inline void ControlServer::mainLoop()
             switch (message_type)
             {
             case ControlMessageType::STATUS:
-                response = statusCallback_();
+                response = replyFrom("STATUS", [&] { return statusCallback_(); });
                 break;
 
             case ControlMessageType::CAPTURE:
@@ -321,7 +445,7 @@ inline void ControlServer::mainLoop()
                 {
                     uint64_t value = 0;
                     std::memcpy(&value, &buffer[1], sizeof(value));
-                    response = captureCallback_(value);
+                    response = replyFrom("CAPTURE", [&] { return captureCallback_(value); });
                 } else
                 {
                     response = "Malformed capture id, expected 8 bytes";
@@ -333,7 +457,7 @@ inline void ControlServer::mainLoop()
                 {
                     int64_t value = 0;
                     std::memcpy(&value, &buffer[1], sizeof(value));
-                    response = exposureCallback_(value);
+                    response = replyFrom("SET_EXPOSURE", [&] { return exposureCallback_(value); });
                 } else
                 {
                     response = "Malformed exposure time, expected 8 bytes";
@@ -345,7 +469,7 @@ inline void ControlServer::mainLoop()
                 {
                     float value = 0;
                     std::memcpy(&value, &buffer[1], sizeof(value));
-                    response = gainCallback_(value);
+                    response = replyFrom("SET_GAIN", [&] { return gainCallback_(value); });
                 } else
                 {
                     response = "Malformed gain, expected 5 bytes";
@@ -359,7 +483,20 @@ inline void ControlServer::mainLoop()
             }
 
             std::cout << response << std::endl;
-            responseCallback_(response);
+
+            // A failure to pass the reply on is logged; the control connection carries on.
+            try
+            {
+                responseCallback_(response);
+            }
+            catch (const std::exception& e)
+            {
+                std::cerr << "Error passing on reply: " << e.what() << std::endl;
+            }
+            catch (...)
+            {
+                std::cerr << "Error passing on reply: unknown exception" << std::endl;
+            }
 
         }
 
@@ -387,7 +524,11 @@ private:
 
 public:
     SendServer(int port) : TCPServer(port) {};
-    ~SendServer() = default;
+
+    ~SendServer() override
+    {
+        SendServer::stop();
+    }
 
     void send(T data)
     {
@@ -424,17 +565,19 @@ public:
 
     void stop() override
     {
+        std::thread* worker = getWorkerThread();
+
+        // Already stopped, for example by a derived class's destructor.
+        if (!worker->joinable()) {
+            return;
+        }
 
         std::cout << std::format("Stopping TCP Server on {}\n", getPort());
 
         running_ = false;
         cvSend_.notify_one();
 
-        std::thread* worker = getWorkerThread();
-
-        if (worker->joinable()) {
-            worker->join();
-        }
+        worker->join();
     }
 
 };
@@ -443,6 +586,11 @@ class MessageServer : public SendServer<std::string>
 {
 public:
     MessageServer(int port) : SendServer(port) {};
+
+    ~MessageServer() override
+    {
+        SendServer::stop();
+    }
 
     void sendFunction(std::string data) override
     {

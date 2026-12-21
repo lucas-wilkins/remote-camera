@@ -2,7 +2,6 @@
 // Runs every test registered with TEST(...). Exits non-zero if any fails.
 //
 
-#include <csignal>
 #include <exception>
 #include <format>
 #include <iostream>
@@ -12,8 +11,8 @@
 
 int main()
 {
-    // A server writing to a socket the test has closed would otherwise kill the test run.
-    std::signal(SIGPIPE, SIG_IGN);
+    // SIGPIPE is deliberately left at its default, which kills the process: the servers must not
+    // raise it when a client disconnects (they write with MSG_NOSIGNAL), and these tests check that.
 
     int failed = 0;
 

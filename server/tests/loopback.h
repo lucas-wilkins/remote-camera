@@ -2,10 +2,10 @@
 // Loopback helpers for the server tests: a free port, a client that connects to it, and a
 // guard that stops a server at the end of a test.
 //
-// Today's servers can only stop cleanly while a client is connected: with no client, the
-// worker thread is blocked in accept() and stop() waits for it forever. So each test
-// declares its Client first and its Running server second. The server is then stopped
-// (while the client is still connected) before the client closes, even when a CHECK fails.
+// Today's servers can only stop cleanly while they are serving a client: otherwise the worker
+// thread is blocked in accept() and stop() waits for it forever. So each test declares its
+// Client first and its Running server second. The server is then stopped (while the client is
+// still connected) before the client closes, even when a CHECK fails.
 //
 
 #ifndef SERVER_TESTS_LOOPBACK_H
@@ -69,8 +69,15 @@ public:
 
     ~Client()
     {
+        close();
+    }
+
+    void close()
+    {
         if (fd_ >= 0)
-            close(fd_);
+            ::close(fd_);
+
+        fd_ = -1;
     }
 
     // The server binds in its own thread, so keep trying until it is listening.
@@ -87,8 +94,7 @@ public:
             if (::connect(fd_, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == 0)
                 break;
 
-            close(fd_);
-            fd_ = -1;
+            close();
 
             CHECK(std::chrono::steady_clock::now() < deadline);
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -102,7 +108,7 @@ public:
 
     void send(const std::string& bytes)
     {
-        CHECK(::send(fd_, bytes.data(), bytes.size(), 0) == static_cast<ssize_t>(bytes.size()));
+        CHECK(::send(fd_, bytes.data(), bytes.size(), MSG_NOSIGNAL) == static_cast<ssize_t>(bytes.size()));
     }
 
     std::string read_exactly(size_t count)

@@ -1,6 +1,7 @@
 //
 // ControlServer decodes each of today's four commands, calls the matching callback with the
-// decoded value, and hands the callback's reply to the response callback.
+// decoded value, and hands the callback's reply to the response callback. A callback that
+// throws gives an error reply instead.
 //
 
 #include <chrono>
@@ -9,6 +10,7 @@
 #include <cstring>
 #include <deque>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 
 #include "check.h"
@@ -139,4 +141,26 @@ TEST(control_server_decodes_gain)
 
     CHECK_EQ(replies.next(), std::string("gain set"));
     CHECK_EQ(gain, 2.5f);
+}
+
+
+TEST(control_server_callback_throws_gives_error_reply)
+{
+    Client client;
+    Replies replies;
+
+    Running<ControlServer> running(free_port());
+    running.server.setResponseCallback([&](std::string reply) { replies.push(reply); });
+    running.server.setStatusCallback([]() -> std::string { throw std::runtime_error("camera fell over"); });
+    running.server.setGainCallback([](float) { return std::string("gain set"); });
+
+    client.connect(running.server.getPort());
+
+    // The failing command gets an error reply naming the command and the reason.
+    client.send(std::string(1, static_cast<char>(ControlMessageType::STATUS)));
+    CHECK_EQ(replies.next(), std::string("ERROR: STATUS failed: camera fell over"));
+
+    // The connection is still served afterwards.
+    client.send(command(ControlMessageType::SET_GAIN, 1.0f));
+    CHECK_EQ(replies.next(), std::string("gain set"));
 }

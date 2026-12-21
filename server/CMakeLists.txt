@@ -116,6 +116,7 @@ add_executable(server_tests
         tests/main.cpp
         tests/test_control_server.cpp
         tests/test_message_server.cpp
+        tests/test_tcp_server.cpp
         rc_utils.cpp
 )
 

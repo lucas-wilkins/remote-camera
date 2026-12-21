@@ -22,6 +22,11 @@ class DataServer : public SendServer<libcamera::Request*>
 public:
     DataServer(int port) : SendServer(port) {};
 
+    ~DataServer() override
+    {
+        SendServer::stop();
+    }
+
     std::mutex requestMutex;
     std::queue<std::unique_ptr<libcamera::Request>> requests;
 
@@ -126,9 +131,13 @@ public:
             }
 
         }
-        catch (const std::runtime_error e)
+        catch (const std::exception& e)
         {
             std::cerr << e.what() << '\n';
+        }
+        catch (...)
+        {
+            std::cerr << "Unknown error while sending camera data\n";
         }
 
         requests.pop(); // Destroys item
@@ -284,20 +293,33 @@ public:
 
     ~Main()
     {
+        // Stop the camera first: completed requests call into the servers, so they must outlive it.
+        camera->stop();
 
         delete controlServer;
         delete messageServer;
         delete dataServer;
 
-        camera->stop();
         allocator.reset();    // destroy buffer allocator
         camera->release();
         camera.reset();       // release shared_ptr
     }
 
+    // Runs on libcamera's thread. Nothing may escape it into libcamera.
     void requestCallback(libcamera::Request* request)
     {
-        dataServer->send(request);
+        try
+        {
+            dataServer->send(request);
+        }
+        catch (const std::exception& e)
+        {
+            std::cerr << "Error queueing completed request: " << e.what() << '\n';
+        }
+        catch (...)
+        {
+            std::cerr << "Error queueing completed request: unknown exception\n";
+        }
     }
 
     std::string exposureCallback(int exposure)
@@ -400,24 +422,26 @@ int main(int argc, char* argv[])
     int data_port = result["data"].as<int>();
     int message_port = result["message"].as<int>();
 
+    // A write to a closed connection fails with an error instead of killing the process.
+    std::signal(SIGPIPE, SIG_IGN);
+
+    // Block Ctrl-C (SIGINT) and SIGTERM before any thread starts. Every thread inherits the mask,
+    // so the signals only arrive at the sigwait below, and shutdown runs in normal code.
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, SIGINT);
+    sigaddset(&set, SIGTERM);
+
+    pthread_sigmask(SIG_BLOCK, &set, nullptr);
+
     try
     {
-        Main main = Main(control_port, message_port, data_port);
+        Main main(control_port, message_port, data_port);
 
-
-        /* Wait until ctrl-C pressed */
-        sigset_t set;
-        sigemptyset(&set);
-        sigaddset(&set, SIGINT);
-
-        // Block SIGINT in this thread.
-        pthread_sigmask(SIG_BLOCK, &set, nullptr);
-
-        // Wait until Ctrl+C is pressed.
         int sig;
         sigwait(&set, &sig);
 
-        std::cout << "Ctrl+C pressed, exiting ...\n";
+        std::cout << std::format("{} received, exiting ...\n", sig == SIGINT ? "Ctrl+C (SIGINT)" : "SIGTERM");
 
     } catch (const std::runtime_error e)
     {
