@@ -70,6 +70,10 @@ public:
     // free its handle. Returns the frame, if it was found.
     std::optional<Frame> discard(Handle handle);
 
+    // Discard every Capturing frame, e.g. after a camera was lost with frames still in it. Their handles
+    // go back to the pool. Returns them, oldest first.
+    std::vector<Frame> discardCapturing();
+
     // If nothing is in flight and the front is Ready, mark it InFlight and return it.
     std::optional<Frame> startSend();
 
@@ -78,6 +82,10 @@ public:
 
     // The connection ended: the in-flight frame, if any, goes back to Ready to be sent again.
     void resetInFlight();
+
+    // Replace every handle, e.g. after the camera was reopened with new buffers. Only while nothing is
+    // pending; returns whether it was done.
+    bool reset(std::vector<Handle> handles);
 
     Counts counts() const;
     size_t capacity() const;
@@ -175,6 +183,31 @@ std::optional<typename PendingFrames<Handle>::Frame> PendingFrames<Handle>::disc
 
 
 template <class Handle>
+std::vector<typename PendingFrames<Handle>::Frame> PendingFrames<Handle>::discardCapturing()
+{
+    std::lock_guard lock(mutex_);
+
+    std::vector<Frame> discarded;
+
+    for (const Frame& frame : pending_)
+    {
+        if (frame.state == State::Capturing)
+            discarded.push_back(frame);
+    }
+
+    std::erase_if(pending_, [](const Frame& frame) { return frame.state == State::Capturing; });
+
+    for (const Frame& frame : discarded)
+        free_.push_back(frame.handle);
+
+    if (pending_.empty())
+        emptied_.notify_all();
+
+    return discarded;
+}
+
+
+template <class Handle>
 std::optional<typename PendingFrames<Handle>::Frame> PendingFrames<Handle>::startSend()
 {
     std::lock_guard lock(mutex_);
@@ -241,8 +274,25 @@ typename PendingFrames<Handle>::Counts PendingFrames<Handle>::counts() const
 
 
 template <class Handle>
+bool PendingFrames<Handle>::reset(std::vector<Handle> handles)
+{
+    std::lock_guard lock(mutex_);
+
+    if (!pending_.empty())
+        return false;
+
+    free_ = std::move(handles);
+    capacity_ = free_.size();
+
+    return true;
+}
+
+
+template <class Handle>
 size_t PendingFrames<Handle>::capacity() const
 {
+    std::lock_guard lock(mutex_);
+
     return capacity_;
 }
 

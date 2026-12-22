@@ -147,6 +147,46 @@ TEST(pending_frames_abandon_and_discard_free_only_capturing_frames)
 }
 
 
+TEST(pending_frames_discard_capturing_keeps_captured_frames)
+{
+    Frames frames(int_handles(5), 1);
+
+    // A camera lost with frames in it: 1 in flight, 1 Ready, and 2 still Capturing between them.
+    capture_ready(frames, 10);
+    frames.acquire(11);
+    capture_ready(frames, 12);
+    frames.acquire(13);
+
+    CHECK(frames.startSend().has_value());
+
+    const std::vector<Frames::Frame> lost = frames.discardCapturing();
+
+    std::vector<uint64_t> lostIds;
+
+    for (const Frames::Frame& frame : lost)
+        lostIds.push_back(frame.image_id);
+
+    CHECK(lostIds == (std::vector<uint64_t>{11, 13}));
+
+    // The captured frames are untouched, still in order, and the lost ones' handles are free again.
+    const Frames::Counts counts = frames.counts();
+    CHECK_EQ(counts.capturing, size_t{0});
+    CHECK_EQ(counts.ready, size_t{1});
+    CHECK_EQ(counts.inFlight, size_t{1});
+    CHECK_EQ(counts.free, size_t{3});
+
+    CHECK_EQ(frames.release()->image_id, uint64_t{10});
+    CHECK_EQ(frames.startSend()->image_id, uint64_t{12});
+    CHECK(frames.release().has_value());
+
+    CHECK(frames.empty());
+    CHECK_EQ(frames.counts().free, size_t{5});
+
+    // Nothing Capturing: nothing discarded.
+    CHECK(frames.discardCapturing().empty());
+}
+
+
 TEST(pending_frames_never_lose_or_duplicate_a_handle)
 {
     constexpr int HANDLES = 5;

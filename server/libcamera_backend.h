@@ -1,0 +1,76 @@
+//
+// The real camera: the first libcamera camera, configured for raw capture.
+//
+
+#ifndef LIBCAMERA_BACKEND_H
+#define LIBCAMERA_BACKEND_H
+
+#include <atomic>
+#include <memory>
+#include <span>
+#include <string>
+#include <vector>
+
+#include <libcamera/libcamera.h>
+#include <libcamera/framebuffer_allocator.h>
+
+#include "camera_backend.h"
+
+
+class LibcameraBackend : public CameraBackend
+{
+public:
+
+    LibcameraBackend();
+    ~LibcameraBackend() override;
+
+    std::string open() override;
+    void stop() override;
+    void close() override;
+
+    std::string queue(int buffer, const FrameSettings& settings) override;
+
+    size_t bufferCount() const override;
+    const std::vector<std::span<const std::byte>>& planes(int buffer) const override;
+
+    std::string description() const override;
+
+private:
+
+    struct Mapping
+    {
+        void* address;
+        size_t length;
+    };
+
+    // Libcamera's threads.
+    void requestCompleted(libcamera::Request* request);
+    void disconnected();
+
+    std::string mapBuffers();
+
+    libcamera::CameraManager cameraManager_;
+    bool managerStarted_ = false;
+
+    std::shared_ptr<libcamera::Camera> camera_;
+    bool acquired_ = false;
+    bool started_ = false;
+
+    // Completions are passed on only while this is set: from just before start() until stop() returns.
+    std::atomic<bool> delivering_{false};
+
+    std::unique_ptr<libcamera::CameraConfiguration> config_;
+    libcamera::Stream* stream_ = nullptr;
+    std::unique_ptr<libcamera::FrameBufferAllocator> allocator_;
+
+    // One request per buffer, created once per open; its cookie is the buffer's index.
+    std::vector<std::unique_ptr<libcamera::Request>> requests_;
+
+    std::vector<Mapping> mappings_;
+    std::vector<std::vector<std::span<const std::byte>>> planes_;
+
+    std::string description_;
+};
+
+
+#endif //LIBCAMERA_BACKEND_H

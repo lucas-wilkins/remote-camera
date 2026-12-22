@@ -15,8 +15,8 @@ if ! cmake -S server -B server/build; then
     exit 1
 fi
 
-# Build the server
-if ! cmake --build server/build --target server; then
+# Build the server, and the program that opens and closes the camera repeatedly (stage 7 checks)
+if ! cmake --build server/build --target server camera_cycle_check; then
     echo "Build failed. Exiting."
     exit 1
 fi

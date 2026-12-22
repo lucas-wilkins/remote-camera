@@ -855,6 +855,10 @@ public:
 
     size_t clientCount() const;
 
+    // Set before start(). Called on the worker thread for each new client; if it returns text, that is
+    // sent to the new client first. It must not wait for a thread that may be calling send().
+    void setGreeting(std::function<std::string()> greeting);
+
 private:
 
     struct Client
@@ -876,7 +880,15 @@ private:
     std::mutex mutex_;
     std::vector<Client> clients_;   // oldest first. Fds are only used by the worker thread.
     std::atomic<size_t> clientCount_{0};
+
+    std::function<std::string()> greeting_ = [] { return std::string(); };
 };
+
+
+inline void MessageServer::setGreeting(std::function<std::string()> greeting)
+{
+    greeting_ = std::move(greeting);
+}
 
 
 inline void MessageServer::send(std::string message)
@@ -1008,12 +1020,31 @@ inline void MessageServer::serviceClients(const std::vector<pollfd>& fds)
 
 inline void MessageServer::addClient(int fd)
 {
+    // Before taking the lock: the greeting may need a lock of its own that another thread holds while
+    // it calls send().
+    std::string greeting;
+
+    try
+    {
+        greeting = greeting_();
+    }
+    catch (...)
+    {
+        std::cerr << std::format("Port {}: greeting for a new client failed\n", getPort());
+    }
+
     std::lock_guard lock(mutex_);
 
     if (clients_.size() >= MAX_CLIENTS)
         dropClient(0, "replaced by a new connection (client limit reached)");
 
     clients_.push_back(Client{fd});
+
+    if (!greeting.empty())
+    {
+        clients_.back().queue.push_back(std::move(greeting));
+        clients_.back().lastProgress = std::chrono::steady_clock::now();
+    }
 
     clientCount_ = clients_.size();
     connected_ = true;

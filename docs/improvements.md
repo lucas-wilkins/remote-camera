@@ -290,9 +290,9 @@ A camera that is attached late, or recovers after a fault, is then picked up wit
 - A frame that fails in the camera (`RequestCancelled`, `FrameError`) is reported as in §3.3.
 
 **Camera disconnects are handled.** libcamera's `Camera::disconnected` signal moves the server to the "no camera" state:
-1. Outstanding requests come back cancelled and are reported as failed (§3.3).
+1. The camera is stopped, and frames still in it are reported as failed. libcamera never returns them after a disconnect: by then the camera has already left the running state, so its `stop()` does nothing. The server writes them off rather than waiting for them.
 2. Frames already `Ready` stay queued and are still delivered: they are already in memory.
-3. The camera is released only after those frames have been delivered, because releasing it also frees their buffers. Until then the server tries to reopen it.
+3. The camera is released only after those frames have been delivered, because releasing it also frees their buffers. Only then does the server try to reopen it, creating new buffers; the old and new buffers never exist at the same time.
 
 **No exception escapes a thread.**
 - Every worker loop (`TCPServer::run` for each port, the camera retry loop) is wrapped in a `try`/`catch (...)` that logs the error, reports it on the message socket where it can, waits briefly, and restarts that loop. It never ends the thread.
@@ -363,7 +363,7 @@ The API's fake server and a small Python test script can run these by hand or in
 | Client with the wrong `version` | Handshake rejected with a clear error, and the server is unaffected |
 | Capture 1000 times with reconnects at random points on random sockets | All 1000 received exactly once; `STATUS` shows 0 outstanding at the end; the server is still running |
 | Start the server with no camera attached, then attach one | Server starts, accepts connections, refuses `CAPTURE` with a reason, then picks up the camera without being restarted |
-| Unplug the camera, or make it fail, partway through a run, with the control client sending no commands | `ERROR` message arrives on the message socket straight away, without any `STATUS` being sent; frames already captured are still delivered; captures are refused until the camera is back |
+| The camera disconnects or fails partway through a run, with the control client sending no commands (simulated camera; the camera can't be unplugged on the Pi) | `ERROR` message arrives on the message socket straight away, without any `STATUS` being sent; frames already captured are still delivered; captures are refused until the camera is back |
 | Make a callback throw (a test hook in `Main`) | The command gets an `ERROR` reply; the server keeps running |
 | Send random bytes to each port for a few minutes (fuzzing) | Connections are closed as protocol errors; the server never crashes and memory use stays flat |
 | Ctrl-C with frames outstanding and a data client connected | Server finishes delivering, then exits |

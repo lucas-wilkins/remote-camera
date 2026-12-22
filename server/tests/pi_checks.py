@@ -20,6 +20,22 @@ Stage 6 checks:
      buffer is free again.
   4. 200 captures in a row leave every buffer free: nothing leaks.
 
+Stage 7 checks (the camera stays attached; nothing needs unplugging):
+  1. camera_cycle_check opens and closes the real camera 5 times in one process, as the server does when it
+     reopens a lost camera: every buffer comes back exactly once, including when stopped with all of them
+     queued; nothing comes back after stop(); and nothing is left open or mapped after each close.
+  2. Another program (rpicam-hello or libcamera-hello) holds the camera, and the server is started: it stays
+     up through several retries; a new message client is told there is no camera without sending STATUS;
+     captures are refused with the reason; STATUS says so.
+  3. That program is stopped: the server opens the camera by itself, and a capture arrives. Then it shuts
+     down cleanly.
+
+On the PC, run against server_sim, passing its options with --server-args, e.g.
+  --server server/build-wsl/server_sim --server-args="--sim-frame-bytes 18580480"
+  --stage 7 --server server/build-wsl/server_sim --server-args="--sim-fail-opens 10"
+(check 7.1 needs the real camera and is skipped; the first 10 opens failing stands in for the held camera. On the
+PC stage 7 runs on its own, as its server_sim options differ from the other stages'.)
+
 Speaks today's protocol: commands are a type byte plus raw value bytes, replies arrive as plain text
 on the message port, and each frame is a 32-byte header ("<IQIqq") followed by bytesused bytes.
 """
@@ -28,6 +44,7 @@ from __future__ import annotations
 
 import argparse
 import re
+import shutil
 import signal
 import socket
 import struct
@@ -52,6 +69,9 @@ REPLY_TIMEOUT = 5.0
 FRAME_TIMEOUT = 20.0
 SETTLE = 0.5                # time for the server to register a new connection
 
+# Extra command-line arguments for the server, from --server-args.
+SERVER_ARGS: list[str] = []
+
 
 @dataclass
 class Result:
@@ -75,7 +95,7 @@ class Server:
     def __init__(self, binary: Path, log_path: Path) -> None:
         self.log_path: Path = log_path
         self._log = open(log_path, "w")
-        self.process: subprocess.Popen[bytes] = subprocess.Popen([str(binary)], stdout=self._log,
+        self.process: subprocess.Popen[bytes] = subprocess.Popen([str(binary), *SERVER_ARGS], stdout=self._log,
                                                                   stderr=subprocess.STDOUT)
 
     def alive(self) -> bool:
@@ -703,6 +723,232 @@ def run_stage6(binary: Path, log_dir: Path) -> list[Result]:
             server.kill()
 
 
+# Stage 7
+
+
+NO_CAMERA_RUN = 10.0        # long enough for several open retries
+CYCLES = 5
+CYCLE_TIMEOUT = 180.0
+HOLDER_SETTLE = 5.0         # time for the other program to open the camera
+CAMERA_OPEN_TIMEOUT = 30.0  # a retry, then the warm-up
+
+# Programs that hold the camera until stopped, and how to run them that way: no preview, no time limit.
+CAMERA_HOLDERS = (["rpicam-hello", "--nopreview", "--timeout", "0"],
+                  ["libcamera-hello", "--nopreview", "--timeout", "0"])
+
+
+def read_for(sock: socket.socket, seconds: float) -> str:
+    """Everything that arrives on a socket within the given time."""
+
+    text = ""
+    deadline = time.monotonic() + seconds
+
+    try:
+        while time.monotonic() < deadline:
+            sock.settimeout(max(0.1, deadline - time.monotonic()))
+
+            try:
+                received = sock.recv(4096)
+
+            except socket.timeout:
+                break
+
+            if not received:
+                break
+
+            text += received.decode(errors="replace")
+
+    finally:
+        sock.settimeout(REPLY_TIMEOUT)
+
+    return text
+
+
+def is_sim(binary: Path) -> bool:
+    return binary.name == "server_sim"
+
+
+def cycle_check(binary: Path, log_dir: Path) -> Result:
+    """Run camera_cycle_check, built next to the server, and keep its output."""
+
+    name = f"7.1 the real camera opens and closes {CYCLES} times, and every buffer comes back"
+    cycler = binary.parent / "camera_cycle_check"
+
+    if not cycler.is_file():
+        return Result(name, False, f"no {cycler}: build the camera_cycle_check target first")
+
+    try:
+        done = subprocess.run([str(cycler), str(CYCLES)], capture_output=True, text=True, timeout=CYCLE_TIMEOUT)
+
+    except subprocess.TimeoutExpired:
+        return Result(name, False, f"did not finish within {CYCLE_TIMEOUT:.0f} s")
+
+    (log_dir / "pi_check_stage7_cycles.log").write_text(done.stdout + done.stderr)
+
+    lines = [line for line in done.stdout.splitlines() if line.strip()]
+    failures = [line for line in lines if line.startswith("FAIL")]
+
+    if done.returncode != 0:
+        detail = "; ".join(failures) if failures else f"exit code {done.returncode}: {done.stderr.strip()[-300:]!r}"
+        return Result(name, False, detail)
+
+    passes = [line for line in lines if line.startswith("PASS")]
+    last = passes[-1].removeprefix("PASS").strip() if passes else ""
+
+    return Result(name, True, f"{lines[-1] if lines else ''}; last: {last}")
+
+
+def start_holder(log_path: Path) -> subprocess.Popen[bytes] | str:
+    """Start another program that holds the camera. Returns it, or why it couldn't be started."""
+
+    command = next((command for command in CAMERA_HOLDERS if shutil.which(command[0])), None)
+
+    if command is None:
+        names = " nor ".join(command[0] for command in CAMERA_HOLDERS)
+        return f"neither {names} was found, so nothing can hold the camera"
+
+    with open(log_path, "w") as log:
+        holder = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT)
+
+    time.sleep(HOLDER_SETTLE)
+
+    if holder.poll() is not None:
+        return f"{command[0]} exited (code {holder.returncode}) instead of holding the camera; see {log_path}"
+
+    return holder
+
+
+def stop_holder(holder: subprocess.Popen[bytes]) -> None:
+    if holder.poll() is None:
+        holder.send_signal(signal.SIGINT)
+
+        try:
+            holder.wait(SHUTDOWN_TIMEOUT)
+
+        except subprocess.TimeoutExpired:
+            holder.kill()
+            holder.wait()
+
+
+def no_camera_check(server: Server, session: Session) -> Result:
+    """The server keeps running with no camera, says so unprompted, and refuses captures with a reason."""
+
+    name = "7.2 with the camera held elsewhere the server stays up, says so unprompted, and refuses captures"
+
+    time.sleep(NO_CAMERA_RUN)
+
+    if not server.alive():
+        return Result(name, False, f"the server exited (code {server.process.returncode})")
+
+    # A new message client is told, with no command sent.
+    listener = connect(MESSAGE_PORT, REPLY_TIMEOUT)
+
+    try:
+        greeting = read_for(listener, REPLY_TIMEOUT)
+
+    finally:
+        listener.close()
+
+    if "no camera" not in greeting.lower():
+        return Result(name, False, f"a new message client was not told there is no camera (got {greeting!r})")
+
+    reply = capture_reply(session, 701)
+
+    if "refused" not in reply.lower() or "no camera" not in reply.lower():
+        return Result(name, False, f"capture not refused with the reason (got {reply!r})")
+
+    status = session.status()
+
+    if "Camera: none" not in status:
+        return Result(name, False, f"STATUS doesn't say there is no camera (got {status!r})")
+
+    return Result(name, True, f"up after {NO_CAMERA_RUN:.0f} s; told: {greeting.strip()!r}; capture: {reply.strip()!r}")
+
+
+def camera_returns_check(session: Session) -> Result:
+    """Once the camera is free, the server opens it by itself, and a capture arrives."""
+
+    name = "7.3 once the camera is free the server opens it by itself, and a capture arrives"
+
+    started = time.monotonic()
+    status = ""
+
+    while "Camera: open" not in status:
+        if time.monotonic() - started > CAMERA_OPEN_TIMEOUT:
+            return Result(name, False, f"not open within {CAMERA_OPEN_TIMEOUT:.0f} s (STATUS: {status!r})")
+
+        time.sleep(1.0)
+        status = session.status()
+
+    seconds = time.monotonic() - started
+
+    reply = capture_reply(session, 702)
+
+    if "refused" in reply.lower() or "error" in reply.lower():
+        return Result(name, False, f"capture refused after the camera opened (got {reply!r})")
+
+    header = session.receive_frame(702)
+
+    return Result(name, True, f"open after {seconds:.0f} s; frame of {header.bytesused} bytes received")
+
+
+def run_stage7(binary: Path, log_dir: Path) -> list[Result]:
+    results: list[Result] = []
+
+    # 7.1: the real camera on its own, before anything else has it.
+    if is_sim(binary):
+        print("Skipping 7.1: it needs the real camera")
+    else:
+        results.append(cycle_check(binary, log_dir))
+
+    # 7.2 and 7.3: on the Pi another program holds the camera; server_sim's --sim-fail-opens stands in for it.
+    holder: subprocess.Popen[bytes] | None = None
+    server: Server | None = None
+
+    if not is_sim(binary):
+        started_holder = start_holder(log_dir / "pi_check_stage7_holder.log")
+
+        if isinstance(started_holder, str):
+            results.append(Result("7.2 camera held by another program", False, started_holder))
+            return results
+
+        holder = started_holder
+
+    try:
+        started, server, session = start_check("7 start while the camera is held elsewhere", binary,
+                                               log_dir / "pi_check_stage7.log")
+        results.append(started)
+
+        if session is None:
+            return results
+
+        try:
+            results.append(no_camera_check(server, session))
+
+            if holder is not None:
+                stop_holder(holder)
+
+            results.append(camera_returns_check(session))
+
+        except (OSError, ConnectionError, struct.error) as error:
+            results.append(Result("7 camera checks", False, f"{type(error).__name__}: {error}"))
+
+        results.append(stop_check("7 SIGTERM shutdown", server, session, signal.SIGTERM, "SIGTERM"))
+
+        return results
+
+    except OSError as error:
+        results.append(Result("7 unexpected network error", False, str(error)))
+        return results
+
+    finally:
+        if server is not None:
+            server.kill()
+
+        if holder is not None:
+            stop_holder(holder)
+
+
 def run_stage5(binary: Path, log_dir: Path) -> list[Result]:
     results: list[Result] = []
     server: Server | None = None
@@ -738,8 +984,12 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--server", type=Path, default=Path("server/build/server"), help="the server binary")
     parser.add_argument("--logs", type=Path, default=Path("/tmp"), help="folder for the server's log files")
-    parser.add_argument("--stage", choices=["4", "5", "6", "all"], default="all", help="which stage's checks to run")
+    parser.add_argument("--stage", choices=["4", "5", "6", "7", "all"], default="all",
+                        help="which stage's checks to run (default: all of them)")
+    parser.add_argument("--server-args", default="", help="extra arguments for the server, e.g. server_sim's options")
     args = parser.parse_args()
+
+    SERVER_ARGS.extend(args.server_args.split())
 
     if not args.server.is_file():
         print(f"No server binary at {args.server}. Build it first.")
@@ -760,6 +1010,9 @@ def main() -> int:
 
     if args.stage in ("6", "all"):
         results += run_stage6(args.server, args.logs)
+
+    if args.stage in ("7", "all"):
+        results += run_stage7(args.server, args.logs)
 
     print()
     for result in results:
