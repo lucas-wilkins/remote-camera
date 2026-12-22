@@ -13,7 +13,8 @@ Stage 5 checks (check 4, turning the client machine's network off, needs a secon
   3. The data client is killed while a frame is being sent; after reconnecting, a capture works.
 
 Stage 6 checks:
-  1. 3 frames are captured with the data client disconnected; once it connects, all 3 arrive, in order.
+  1. 3 frames (or one per buffer, if there are fewer) are captured with the data client disconnected; once
+     it connects, all arrive, in order.
   2. The data client is killed part way through a frame; after reconnecting, that frame arrives again, whole.
   3. Captures with no data client go on until refused; after reconnecting, everything arrives and every
      buffer is free again.
@@ -525,7 +526,10 @@ def held_until_connected_check(session: Session) -> Result:
     """Capture with no data client, then connect one."""
 
     name = "6.1 frames captured with no data client arrive, in order, once it connects"
-    cookies = [601, 602, 603]
+
+    # No more than the server has buffers for: the next one would be refused, which is check 6.3.
+    total = buffer_counts(session).total
+    cookies = [601, 602, 603][:total]
 
     session.data.close()
     time.sleep(SETTLE)
@@ -590,6 +594,9 @@ def refused_when_full_check(session: Session) -> Result:
     if not refusal:
         return Result(name, False, f"{len(accepted)} captures accepted and none refused")
 
+    if not accepted:
+        return Result(name, False, f"the first capture was refused: '{refusal}'")
+
     full = buffer_counts(session)
 
     session.data = connect(DATA_PORT, REPLY_TIMEOUT)
@@ -626,6 +633,38 @@ def no_leak_check(session: Session) -> Result:
     return Result(name, True, f"all {counts.total} buffers free")
 
 
+def recover(session: Session) -> None:
+    """After a check, put the session back in a known state, even if the check failed part way: every held
+    frame received and thrown away, so every buffer is free, and a fresh data connection."""
+
+    if session.data.fileno() == -1:
+        session.data = connect(DATA_PORT, REPLY_TIMEOUT)
+        time.sleep(SETTLE)
+
+    deadline = time.monotonic() + FRAME_TIMEOUT
+    session.data.settimeout(1.0)
+
+    try:
+        while time.monotonic() < deadline:
+            counts = buffer_counts(session)
+
+            # Everything sent. Bytes may still be unread, so start the next check on a fresh connection.
+            if counts.free == counts.total:
+                session.data.close()
+                session.data = connect(DATA_PORT, REPLY_TIMEOUT)
+                time.sleep(SETTLE)
+                return
+
+            try:
+                session.data.recv(4 * 1024 * 1024)
+
+            except socket.timeout:
+                pass
+
+    finally:
+        session.data.settimeout(REPLY_TIMEOUT)
+
+
 def run_stage6(binary: Path, log_dir: Path) -> list[Result]:
     results: list[Result] = []
     server: Server | None = None
@@ -643,6 +682,13 @@ def run_stage6(binary: Path, log_dir: Path) -> list[Result]:
 
             except (OSError, ConnectionError, struct.error) as error:
                 results.append(Result(f"6 {check.__name__}", False, f"{type(error).__name__}: {error}"))
+
+            # A failed check mustn't leave frames held or the data socket closed for the next one.
+            try:
+                recover(session)
+
+            except (OSError, ConnectionError) as error:
+                results.append(Result(f"6 recovery after {check.__name__}", False, f"{type(error).__name__}: {error}"))
 
         results.append(stop_check("6 SIGTERM shutdown", server, session, signal.SIGTERM, "SIGTERM"))
 
