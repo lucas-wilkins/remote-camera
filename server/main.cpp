@@ -9,6 +9,8 @@
 #include <csignal>
 #include <sys/mman.h>
 #include <random>
+#include <condition_variable>
+#include <mutex>
 
 #include "lib/cxxopts.hpp"
 
@@ -173,6 +175,16 @@ public:
     // Set on the first shutdown signal: no more captures, while what is pending is delivered.
     std::atomic<bool> draining{false};
 
+    // Warm-up, before the servers exist: see warmUp().
+    static constexpr std::chrono::seconds WARM_UP_TIMEOUT{20};
+
+    std::mutex warmUpMutex;
+    std::condition_variable warmUpDone;
+    std::atomic<bool> warmingUp{false};
+    bool warmUpSucceeded = false;
+    size_t warmUpOutstanding = 0;
+    size_t warmUpDiscarded = 0;
+
     Main(int control_port, int message_port, int data_port)
     {
         cameraManager.start();
@@ -247,6 +259,8 @@ public:
             );
 
             camera->start();
+
+            warmUp();
 
             /*
              * Create servers and wire them up
@@ -347,6 +361,106 @@ public:
     }
 
     /*
+     * Reset an idle request and give it the current exposure settings, ready to queue.
+     */
+    void prepareRequest(libcamera::Request* request)
+    {
+        request->reuse(libcamera::Request::ReuseBuffers);
+
+        // Manual exposure settings
+        request->controls().set(libcamera::controls::AeEnable, false);
+        request->controls().set(libcamera::controls::ExposureTime, exposureTime);
+        request->controls().set(libcamera::controls::AnalogueGain, analogueGain);
+    }
+
+    /*
+     * Run the camera until it produces a normal frame, before any client can capture.
+     *
+     * After start(), the Raspberry Pi pipeline marks its first frames as startup frames (FrameStartup)
+     * or invalid (FrameError) while its algorithms settle. Those frames are captured here and thrown
+     * away, so a client capture never gets one. Every request is queued; each one that comes back
+     * before a normal frame has been seen is queued again. Once all have come back, they are idle
+     * and go into the pool.
+     */
+    void warmUp()
+    {
+        {
+            std::lock_guard lock(warmUpMutex);
+
+            warmingUp = true;
+            warmUpOutstanding = requests.size();
+        }
+
+        std::string failure;
+
+        for (const std::unique_ptr<libcamera::Request>& request : requests)
+        {
+            prepareRequest(request.get());
+
+            const int ret = camera->queueRequest(request.get());
+
+            if (ret < 0)
+            {
+                failure = std::format("queueRequest failed: {}", std::strerror(-ret));
+
+                std::lock_guard lock(warmUpMutex);
+                warmUpOutstanding--;
+            }
+        }
+
+        // Wait for every queued request to come back.
+        {
+            std::unique_lock lock(warmUpMutex);
+
+            const bool finished = warmUpDone.wait_for(lock, WARM_UP_TIMEOUT, [this]
+            {
+                return warmUpOutstanding == 0;
+            });
+
+            if (!finished)
+                failure = "the camera did not return its frames in time";
+            else if (failure.empty() && !warmUpSucceeded)
+                failure = "no normal frame from the camera";
+        }
+
+        // On failure, stop the camera so no request is still queued when Main's members are destroyed.
+        if (!failure.empty())
+        {
+            camera->stop();
+            throw std::runtime_error(std::format("Camera warm-up failed: {}", failure));
+        }
+
+        warmingUp = false;
+
+        std::cout << std::format("Camera warm-up: {} startup frame(s) discarded\n", warmUpDiscarded);
+    }
+
+    // Runs on libcamera's thread, during warmUp().
+    void warmUpCallback(libcamera::Request* request)
+    {
+        std::lock_guard lock(warmUpMutex);
+
+        const bool succeeded = frameSucceeded(*request);
+
+        if (succeeded)
+            warmUpSucceeded = true;
+        else
+            warmUpDiscarded++;
+
+        // Not yet settled: run this request again. Cancelled means the camera is stopping.
+        if (!warmUpSucceeded && request->status() != libcamera::Request::RequestCancelled)
+        {
+            prepareRequest(request);
+
+            if (camera->queueRequest(request) == 0)
+                return;
+        }
+
+        warmUpOutstanding--;
+        warmUpDone.notify_all();
+    }
+
+    /*
      * Wait until every pending frame has been delivered, or another shutdown signal arrives.
      * Captures are refused from now on.
      */
@@ -400,6 +514,13 @@ public:
     {
         try
         {
+            // warmingUp only changes while no request is queued, so reading it here is safe.
+            if (warmingUp)
+            {
+                warmUpCallback(request);
+                return;
+            }
+
             if (frameSucceeded(*request))
             {
                 if (frames->markReady(request))
@@ -413,10 +534,13 @@ public:
 
             if (frame)
             {
-                messageServer->send(std::format(
+                const std::string text = std::format(
                     "ERROR: Frame for image ID {} failed in the camera ({}), it will not be sent",
                     frame->image_id,
-                    request->status() == libcamera::Request::RequestCancelled ? "cancelled" : "frame error"));
+                    failureReason(*request));
+
+                std::cout << text << '\n';
+                messageServer->send(text);
             }
         }
         catch (const std::exception& e)
@@ -427,6 +551,25 @@ public:
         {
             std::cerr << "Error handling completed request: unknown exception\n";
         }
+    }
+
+    static std::string failureReason(const libcamera::Request& request)
+    {
+        if (request.status() == libcamera::Request::RequestCancelled)
+            return "cancelled";
+
+        for (const auto &[stream, buffer] : request.buffers())
+        {
+            switch (buffer->metadata().status)
+            {
+            case libcamera::FrameMetadata::FrameSuccess:   break;
+            case libcamera::FrameMetadata::FrameError:     return "frame error";
+            case libcamera::FrameMetadata::FrameCancelled: return "frame cancelled";
+            case libcamera::FrameMetadata::FrameStartup:   return "startup frame";
+            }
+        }
+
+        return "unknown";
     }
 
     static bool frameSucceeded(const libcamera::Request& request)
@@ -489,12 +632,7 @@ public:
         // camera doesn't take it, it goes straight back to the pool.
         try
         {
-            request->reuse(libcamera::Request::ReuseBuffers);
-
-            // Manual exposure settings
-            request->controls().set(libcamera::controls::AeEnable, false);
-            request->controls().set(libcamera::controls::ExposureTime, exposureTime);
-            request->controls().set(libcamera::controls::AnalogueGain, analogueGain);
+            prepareRequest(request);
 
             const int ret = camera->queueRequest(request);
 
