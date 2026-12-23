@@ -34,7 +34,7 @@ public:
 
     // camera and infos belong to Main. A frame's buffer and info stay valid while it is pending.
     DataServer(int port, Frames& frames, const CameraBackend& camera, const std::vector<FrameInfo>& infos)
-        : FrameSendServer(port, frames), camera_(camera), infos_(infos) {}
+        : FrameSendServer(port, frames, "Data"), camera_(camera), infos_(infos) {}
 
     ~DataServer() override
     {

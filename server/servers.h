@@ -57,7 +57,8 @@ class TCPServer
 {
 public:
 
-    TCPServer(int port, bool noDelay);
+    // name says which server this is in the log: "Control" gives "Control server: ...".
+    TCPServer(int port, bool noDelay, std::string name = "Unnamed");
     virtual ~TCPServer();
 
     TCPServer(const TCPServer&) = delete;
@@ -68,6 +69,7 @@ public:
 
     bool connected() const;
     int getPort() const;
+    const std::string& getName() const;
 
     // Client socket settings: a dead peer is noticed after about 5 + 2 * 3 = 11 s without traffic,
     // and a client that stops reading makes a blocked write fail after the send timeout.
@@ -101,13 +103,15 @@ private:
 
     int port_;
     bool noDelay_;
+    std::string name_;
     int wakeFd_;
 
     std::thread worker_;
 };
 
 
-inline TCPServer::TCPServer(int port, bool noDelay) : port_(port), noDelay_(noDelay)
+inline TCPServer::TCPServer(int port, bool noDelay, std::string name)
+    : port_(port), noDelay_(noDelay), name_(std::move(name))
 {
     wakeFd_ = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
 
@@ -142,7 +146,7 @@ inline void TCPServer::stop()
     running_ = false;
     wake();
 
-    std::cout << std::format("Stopping TCP server on port {}\n", port_);
+    std::cout << std::format("{} server: stopping\n", name_);
     worker_.join();
 }
 
@@ -156,6 +160,12 @@ inline bool TCPServer::connected() const
 inline int TCPServer::getPort() const
 {
     return port_;
+}
+
+
+inline const std::string& TCPServer::getName() const
+{
+    return name_;
 }
 
 
@@ -188,7 +198,7 @@ inline int TCPServer::wakeFd() const
  */
 inline void TCPServer::run()
 {
-    std::cout << std::format("TCP server starting on port {}\n", port_);
+    std::cout << std::format("{} server: starting\n", name_);
 
     while (running_)
     {
@@ -200,17 +210,17 @@ inline void TCPServer::run()
 
             if (listen_fd >= 0)
             {
-                std::osyncstream(std::cout) << std::format("TCP server listening on port {}\n", port_);
+                std::osyncstream(std::cout) << std::format("{} server: listening on port {}\n", name_, port_);
                 serve(listen_fd);
             }
         }
         catch (const std::exception& e)
         {
-            std::cerr << std::format("Port {}: server error: {}. Restarting\n", port_, e.what());
+            std::cerr << std::format("{} server: server error: {}. Restarting\n", name_, e.what());
         }
         catch (...)
         {
-            std::cerr << std::format("Port {}: unknown server error. Restarting\n", port_);
+            std::cerr << std::format("{} server: unknown server error. Restarting\n", name_);
         }
 
         // Close the listening socket however serve() ended, so the port can be bound again.
@@ -223,7 +233,7 @@ inline void TCPServer::run()
         waitWhileRunning(std::chrono::seconds(1));
     }
 
-    std::cout << std::format("Server on port {} stopped\n", port_);
+    std::cout << std::format("{} server: stopped\n", name_);
 }
 
 
@@ -263,7 +273,7 @@ inline int TCPServer::openListeningSocket()
         if (fd >= 0)
             close(fd);
 
-        std::cerr << std::format("Port {}: {} failed ({}), retrying in 2 s\n", port_, step, std::strerror(error));
+        std::cerr << std::format("{} server: {} on port {} failed ({}), retrying in 2 s\n", name_, step, port_, std::strerror(error));
 
         waitWhileRunning(std::chrono::seconds(2));
     }
@@ -284,7 +294,7 @@ inline int TCPServer::acceptClient(int listen_fd)
 
     if (fd < 0)
     {
-        std::cerr << std::format("Port {}: accept failed ({})\n", port_, std::strerror(errno));
+        std::cerr << std::format("{} server: accept failed ({})\n", name_, std::strerror(errno));
 
         // A failure that repeats (for example, out of file descriptors) must not spin the worker.
         waitWhileRunning(std::chrono::milliseconds(100));
@@ -296,7 +306,7 @@ inline int TCPServer::acceptClient(int listen_fd)
     char text[INET_ADDRSTRLEN] = "?";
     inet_ntop(AF_INET, &address.sin_addr, text, sizeof(text));
 
-    std::cout << std::format("Port {}: client connected from {}:{}\n", port_, text, ntohs(address.sin_port));
+    std::cout << std::format("{} server: client connected from {}:{}\n", name_, text, ntohs(address.sin_port));
 
     return fd;
 }
@@ -422,18 +432,18 @@ inline void SingleClientServer::serve(int listen_fd)
         }
         catch (const std::exception& e)
         {
-            std::cerr << std::format("Port {}: error serving client: {}\n", getPort(), e.what());
+            std::cerr << std::format("{} server: error serving client: {}\n", getName(), e.what());
         }
         catch (...)
         {
-            std::cerr << std::format("Port {}: unknown error serving client\n", getPort());
+            std::cerr << std::format("{} server: unknown error serving client\n", getName());
         }
 
         connected_ = false;
         clientFd_ = -1;
         close(fd);
 
-        std::cout << std::format("Port {}: client disconnected\n", getPort());
+        std::cout << std::format("{} server: client disconnected\n", getName());
     }
 
     // A client accepted just as the server stopped.
@@ -507,7 +517,7 @@ inline SingleClientServer::ClientEvents SingleClientServer::pollClient(short cli
             replacement_ = fd;
             events.ended = true;
 
-            std::cout << std::format("Port {}: client replaced by the new connection\n", getPort());
+            std::cout << std::format("{} server: client replaced by the new connection\n", getName());
             return events;
         }
     }
@@ -535,7 +545,7 @@ class ControlServer : public SingleClientServer
 {
 public:
 
-    explicit ControlServer(int port) : SingleClientServer(port, true) {}
+    explicit ControlServer(int port) : SingleClientServer(port, true, "Control") {}
     ~ControlServer() override;
 
     void setExposureCallback(std::function<std::string(int64_t)> callback);
@@ -759,7 +769,8 @@ public:
     using Frames = PendingFrames<Handle>;
     using Frame = typename Frames::Frame;
 
-    FrameSendServer(int port, Frames& frames) : SingleClientServer(port, false), frames_(frames) {}
+    FrameSendServer(int port, Frames& frames, std::string name = "Unnamed")
+        : SingleClientServer(port, false, std::move(name)), frames_(frames) {}
 
     ~FrameSendServer() override
     {
@@ -843,7 +854,7 @@ public:
     static constexpr size_t MAX_CLIENTS = 8;
     static constexpr size_t MAX_QUEUED_MESSAGES = 1000;
 
-    explicit MessageServer(int port) : TCPServer(port, true) {}
+    explicit MessageServer(int port) : TCPServer(port, true, "Message") {}
 
     ~MessageServer() override
     {
@@ -1030,7 +1041,7 @@ inline void MessageServer::addClient(int fd)
     }
     catch (...)
     {
-        std::cerr << std::format("Port {}: greeting for a new client failed\n", getPort());
+        std::cerr << std::format("{} server: greeting for a new client failed\n", getName());
     }
 
     std::lock_guard lock(mutex_);
@@ -1054,7 +1065,7 @@ inline void MessageServer::addClient(int fd)
 // Call with mutex_ held.
 inline void MessageServer::dropClient(size_t index, const char* reason)
 {
-    std::cout << std::format("Port {}: message client dropped: {}\n", getPort(), reason);
+    std::cout << std::format("{} server: message client dropped: {}\n", getName(), reason);
 
     close(clients_[index].fd);
     clients_.erase(clients_.begin() + static_cast<std::ptrdiff_t>(index));
