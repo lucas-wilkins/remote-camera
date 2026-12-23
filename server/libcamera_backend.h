@@ -50,8 +50,10 @@ private:
 
     std::string mapBuffers();
 
-    libcamera::CameraManager cameraManager_;
-    bool managerStarted_ = false;
+    // Exists only while the camera is open: created by open(), destroyed by close(). The Raspberry Pi
+    // pipeline sets up the sensor when the manager starts, so a manager started while another program
+    // was streaming must not be kept for the next attempt.
+    std::unique_ptr<libcamera::CameraManager> cameraManager_;
 
     std::shared_ptr<libcamera::Camera> camera_;
     bool acquired_ = false;

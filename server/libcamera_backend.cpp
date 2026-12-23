@@ -23,25 +23,11 @@ LibcameraBackend::~LibcameraBackend()
 {
     stop();
     close();
-
-    if (managerStarted_)
-        cameraManager_.stop();
 }
 
 
 std::string LibcameraBackend::open()
 {
-    // The camera manager is started once, and kept for the life of the backend.
-    if (!managerStarted_)
-    {
-        const int ret = cameraManager_.start();
-
-        if (ret < 0)
-            return std::format("the camera manager failed to start: {}", std::strerror(-ret));
-
-        managerStarted_ = true;
-    }
-
     // Anything that fails below undoes what was done before it.
     auto fail = [this](std::string reason)
     {
@@ -51,8 +37,14 @@ std::string LibcameraBackend::open()
         return reason;
     };
 
+    // A fresh camera manager for every open, so the sensor is set up as it is now (see cameraManager_).
+    cameraManager_ = std::make_unique<libcamera::CameraManager>();
+
+    if (const int ret = cameraManager_->start(); ret < 0)
+        return fail(std::format("the camera manager failed to start: {}", std::strerror(-ret)));
+
     // Find and acquire the camera.
-    const std::vector<std::shared_ptr<libcamera::Camera>> cameras = cameraManager_.cameras();
+    const std::vector<std::shared_ptr<libcamera::Camera>> cameras = cameraManager_->cameras();
 
     if (cameras.empty())
         return fail("no cameras found");
@@ -218,6 +210,9 @@ void LibcameraBackend::close()
 
     acquired_ = false;
     camera_.reset();
+
+    // The manager last, once nothing refers to its camera. Its destructor stops it if it was started.
+    cameraManager_.reset();
 
     format_ = StreamFormat{};
     description_.clear();
