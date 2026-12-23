@@ -36,7 +36,8 @@ Stage 8 checks (protocol v1):
   2. A frame received in full but not acknowledged is sent again, whole, after the data client reconnects,
      with the same frame_seq and its attempt count one higher.
   3. Each frame's header describes the image: its size, stride and pixel format (printed, to confirm the
-     camera's format), and the exposure and gain it was taken with.
+     camera's format), and the exposure and gain it was taken with. A new exposure or gain takes up to 2
+     frames to come into effect, so up to 2 extra frames are captured until one has the new values.
 
 On the PC, run against server_sim, passing its options with --server-args, e.g.
   --server server/build-wsl/server_sim --server-args="--sim-frame-bytes 18580480"
@@ -73,6 +74,10 @@ STARTUP_TIMEOUT = 30.0      # camera setup, plus a bind retry or two
 SHUTDOWN_TIMEOUT = 15.0
 REPLY_TIMEOUT = 5.0
 FRAME_TIMEOUT = 20.0
+
+# Frames a new exposure or gain may take to come into effect: libcamera's exposureDelay and gainDelay for the
+# imx477 (protocol.md §6). Frames before then carry the old values.
+SETTLE_FRAMES = 2
 SETTLE = 0.5                # time for the server to register a new connection
 
 # Extra command-line arguments for the server, from --server-args.
@@ -716,7 +721,23 @@ def no_camera_check(server: Server, session: Session) -> Result:
     return Result(name, True, f"up after {NO_CAMERA_RUN:.0f} s; told: {greeting.text!r}; capture: {reply.text!r}")
 
 
-def camera_returns_check(session: Session) -> Result:
+def latest_camera_news(server: Server, session: Session) -> str:
+    """What the server last said about the camera: the last camera message pushed to the session, and the last
+    camera line in its log (which has every retry, including the repeats that aren't pushed)."""
+
+    session.messages.read_for(0.5)
+
+    camera_events = (Event.CAMERA_AVAILABLE, Event.CAMERA_UNAVAILABLE)
+    pushed = [message.text for message in session.messages.messages if message.event in camera_events]
+
+    logged = [line.strip() for line in server.log_text().splitlines()
+              if line.startswith(("ERROR:", "INFO:")) and "camera" in line.lower()]
+
+    return (f"last camera message: {pushed[-1] if pushed else 'none'!r}; "
+            f"last camera line in the log: {logged[-1] if logged else 'none'!r}")
+
+
+def camera_returns_check(server: Server, session: Session) -> Result:
     """Once the camera is free, the server opens it by itself, and a capture arrives."""
 
     name = "7.3 once the camera is free the server opens it by itself, and a capture arrives"
@@ -725,7 +746,8 @@ def camera_returns_check(session: Session) -> Result:
 
     while session.status().get("camera") != "available":
         if time.monotonic() - started > CAMERA_OPEN_TIMEOUT:
-            return Result(name, False, f"not open within {CAMERA_OPEN_TIMEOUT:.0f} s")
+            return Result(name, False, f"not open within {CAMERA_OPEN_TIMEOUT:.0f} s; "
+                                       f"{latest_camera_news(server, session)}")
 
         time.sleep(1.0)
 
@@ -734,7 +756,8 @@ def camera_returns_check(session: Session) -> Result:
     reply = session.capture(702)
 
     if reply.status != Status.OK:
-        return Result(name, False, f"capture refused after the camera opened (got {reply.text!r})")
+        return Result(name, False, f"capture refused after the camera opened (got {reply.text!r}); "
+                                   f"{latest_camera_news(server, session)}")
 
     header = receive_image(session, 702)
 
@@ -777,7 +800,7 @@ def run_stage7(binary: Path, log_dir: Path) -> list[Result]:
             if holder is not None:
                 stop_holder(holder)
 
-            results.append(camera_returns_check(session))
+            results.append(camera_returns_check(server, session))
 
         except CHECK_ERRORS as error:
             results.append(Result("7 camera checks", False, f"{type(error).__name__}: {error}"))
@@ -872,8 +895,21 @@ def header_describes_frame_check(session: Session) -> Result:
     session.set_exposure(12_345)
     session.set_gain(1.5)
 
-    session.capture(821)
-    header = receive_image(session, 821)
+    # The rounding allowed: the camera sets the exposure in whole lines, and the gain in its own steps.
+    def has_new_settings(frame: ImageHeader) -> bool:
+        return abs(frame.exposure - 12_345) <= 200 and abs(frame.analogue_gain - 1.5) <= 0.1
+
+    # The new settings may take up to SETTLE_FRAMES frames to come into effect.
+    taken: list[ImageHeader] = []
+
+    for image_id in range(821, 822 + SETTLE_FRAMES):
+        session.capture(image_id)
+        taken.append(receive_image(session, image_id))
+
+        if has_new_settings(taken[-1]):
+            break
+
+    header = taken[-1]
 
     session.set_exposure(10_000)
     session.set_gain(2.0)
@@ -890,13 +926,12 @@ def header_describes_frame_check(session: Session) -> Result:
     if header.bytesused > header.stride * header.height:
         return Result(name, False, f"{header.bytesused} bytes is more than stride x height ({layout})")
 
-    # The camera may round the exposure to its line time, so only roughly.
-    if abs(header.exposure - 12_345) > 200 or abs(header.analogue_gain - 1.5) > 0.1:
-        return Result(name, False, f"taken with exposure {header.exposure} us, gain {header.analogue_gain:.2f}; "
-                                   f"asked for 12345 us, 1.5")
+    if not has_new_settings(header):
+        seen = ", ".join(f"{frame.exposure} us / {frame.analogue_gain:.2f}" for frame in taken)
+        return Result(name, False, f"asked for 12345 us / 1.50, but {len(taken)} frames were taken with: {seen}")
 
     return Result(name, True, f"{layout}; {header.bytesused} bytes; exposure {header.exposure} us, "
-                              f"gain {header.analogue_gain:.2f}")
+                              f"gain {header.analogue_gain:.2f}, in effect from frame {len(taken)} after the change")
 
 
 def run_stage8(binary: Path, log_dir: Path) -> list[Result]:

@@ -310,6 +310,8 @@ The client sends nothing after `Hello`. Any byte it sends is a protocol error an
 
 Python: `"<IQQBHQIqqfIIIIQ"`. C++: `static_assert(sizeof(ImageDataHeader) == 79)`.
 
+**`exposure` and `analogue_gain` are what the frame was actually taken with, not what was asked for.** In libcamera a new exposure or gain takes effect a few frames after it is requested: for the imx477, 2 frames for each (`exposureDelay` and `gainDelay` in libcamera's `camera_sensor_properties.cpp`). The camera only runs while captures are waiting, so the first frames captured after `SET_EXPOSURE` or `SET_GAIN` may still have the old values. The server never hides or drops such frames: it sends every frame with the values libcamera reports for it, and it is up to the client to decide whether to use a frame whose settings differ from those requested. Tests that check the settings allow for this by capturing up to 2 extra frames after a change.
+
 ```cpp
 #pragma pack(push, 1)
 struct ImageDataHeader {

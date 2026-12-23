@@ -20,6 +20,10 @@ from client_api import (CommandError, ControlClient, DataClient, Frame, Message,
 from client_api.transport import ConnectionConfig
 from conftest import TIMEOUT, Collected, ServerProcess, eventually, status, wait_for_camera
 
+# Frames a new exposure or gain may take to come into effect: libcamera's exposureDelay and gainDelay for the
+# imx477 (protocol.md §6). Frames before then carry the old values, and it is up to the client to use them or not.
+SETTLE_FRAMES = 2
+
 
 def capture(control: ControlClient, image_id: int) -> Message:
     """Capture, and return the server's OK reply."""
@@ -85,14 +89,24 @@ def test_frames_carry_the_settings_they_were_taken_with(control: ControlClient, 
         assert control.set_exposure(exposure_us).result(TIMEOUT).status == MessageStatus.OK
         assert control.set_gain(gain).result(TIMEOUT).status == MessageStatus.OK
 
-        reply = capture(control, exposure_us)
-        frame = data.wait_for_frame(timeout=TIMEOUT)
-
-        check_frame(frame, reply)
-
         # The sensor rounds the exposure to whole lines and the gain to its own steps.
-        assert abs(frame.exposure - exposure_us) <= max(200, exposure_us // 50)
-        assert frame.gain == pytest.approx(gain, abs=0.1)
+        def has_new_settings(frame: Frame) -> bool:
+            return abs(frame.exposure - exposure_us) <= max(200, exposure_us // 50) and abs(frame.gain - gain) <= 0.1
+
+        # The first frame with the new settings comes within SETTLE_FRAMES frames of the change.
+        taken: list[Frame] = []
+
+        for attempt in range(1 + SETTLE_FRAMES):
+            reply = capture(control, exposure_us + attempt)
+            taken.append(data.wait_for_frame(timeout=TIMEOUT))
+
+            check_frame(taken[-1], reply)
+
+            if has_new_settings(taken[-1]):
+                break
+
+        seen = [(frame.exposure, round(frame.gain, 2)) for frame in taken]
+        assert has_new_settings(taken[-1]), f"asked for {exposure_us} us at gain {gain}, frames were taken with {seen}"
 
 
 def test_bad_settings_are_refused_before_they_are_sent(control: ControlClient) -> None:
