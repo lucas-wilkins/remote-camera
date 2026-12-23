@@ -338,7 +338,7 @@ struct ImageDataHeader {
 
 **Body layout.** For `OK`, the body is the frame's plane data as the camera wrote it: `height` rows of `stride` bytes each. `bytesused` is normally `stride × height`. A client finds row `r` at byte `r × stride`, and takes the meaningful bytes of each row from the pixel format, not from `stride`.
 
-For the current sensor mode the expected values are `pixel_format` `"RG12"` (`0x32314752`, 12-bit Bayer RGGB) and `format_modifier` `0x0A00000000000001` (MIPI CSI-2 packed: two pixels in three bytes). A client must check both and report a format it can't unpack instead of guessing. *These two values are to be confirmed on the Pi in stage 8.*
+For the current sensor mode the expected values are `pixel_format` `"RG12"` (`0x32314752`, 12-bit Bayer RGGB) and `format_modifier` `0x0B00000000000001` (MIPI CSI-2 packed: two pixels in three bytes). The modifier is `fourcc_mod_code(MIPI, 1)`, and libcamera's MIPI vendor code is `0x0b` (`0x0a` is Amlogic's). A client must check both and report a format it can't unpack instead of guessing.
 
 ### 6.2 `DataAck`: 4 bytes
 
@@ -438,13 +438,13 @@ ef cd ab 89 67 45 23 01 07 00 00 00 88 77 66 55
 00 00
 ```
 
-**`ImageDataHeader`** (`image_id`, `frame_seq`, `OK`, `attempt` 1, `timestamp` 1734700000123456789, `bytesused` 18580480, `frame_duration` 33333, `exposure` 10000, `analogue_gain` 2.0, `width` 4056, `height` 3040, `stride` 6112, `pixel_format` `0x32314752`, `format_modifier` `0x0A00000000000001`):
+**`ImageDataHeader`** (`image_id`, `frame_seq`, `OK`, `attempt` 1, `timestamp` 1734700000123456789, `bytesused` 18580480, `frame_duration` 33333, `exposure` 10000, `analogue_gain` 2.0, `width` 4056, `height` 3040, `stride` 6112, `pixel_format` `0x32314752`, `format_modifier` `0x0B00000000000001`):
 ```
 52 49 4d 47 88 77 66 55 44 33 22 11 a8 a7 a6 a5
 a4 a3 a2 a1 00 01 00 15 8d 3a 93 75 e4 12 18 00
 84 1b 01 35 82 00 00 00 00 00 00 10 27 00 00 00
 00 00 00 00 00 00 40 d8 0f 00 00 e0 0b 00 00 e0
-17 00 00 52 47 31 32 01 00 00 00 00 00 00 0a
+17 00 00 52 47 31 32 01 00 00 00 00 00 00 0b
 ```
 
 **`DataAck`**:

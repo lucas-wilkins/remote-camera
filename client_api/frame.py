@@ -10,8 +10,8 @@ import numpy.typing as npt
 from .errors import UnsupportedFormatError
 from .protocol import FrameStatus, ImageHeader
 
-# DRM format modifier for MIPI CSI-2 packed data (fourcc_mod_code(MIPI, 1)).
-MIPI_CSI2_PACKED = 0x0A00000000000001
+# DRM format modifier for MIPI CSI-2 packed data: fourcc_mod_code(MIPI, 1), with the MIPI vendor code 0x0b.
+MIPI_CSI2_PACKED = 0x0B00000000000001
 LINEAR = 0
 
 BayerOrder = Literal["RGGB", "BGGR", "GRBG", "GBRG"]

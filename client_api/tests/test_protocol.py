@@ -41,13 +41,13 @@ IMAGE = h("""
 a4 a3 a2 a1 00 01 00 15 8d 3a 93 75 e4 12 18 00
 84 1b 01 35 82 00 00 00 00 00 00 10 27 00 00 00
 00 00 00 00 00 00 40 d8 0f 00 00 e0 0b 00 00 e0
-17 00 00 52 47 31 32 01 00 00 00 00 00 00 0a""")
+17 00 00 52 47 31 32 01 00 00 00 00 00 00 0b""")
 ACK = h("52 41 43 4b")
 
 IMAGE_VALUES = ImageHeader(image_id=IMAGE_ID, frame_seq=FRAME_SEQ, status=FrameStatus.OK, attempt=1,
                            timestamp=1734700000123456789, bytesused=18580480, frame_duration=33333,
                            exposure=10000, analogue_gain=2.0, width=4056, height=3040, stride=6112,
-                           pixel_format=0x32314752, format_modifier=0x0A00000000000001)
+                           pixel_format=0x32314752, format_modifier=0x0B00000000000001)
 
 
 def test_struct_sizes() -> None:

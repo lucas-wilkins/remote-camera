@@ -138,7 +138,7 @@ TEST(protocol_image_header_vector)
         "a4 a3 a2 a1 00 01 00 15 8d 3a 93 75 e4 12 18 00"
         "84 1b 01 35 82 00 00 00 00 00 00 10 27 00 00 00"
         "00 00 00 00 00 00 40 d8 0f 00 00 e0 0b 00 00 e0"
-        "17 00 00 52 47 31 32 01 00 00 00 00 00 00 0a");
+        "17 00 00 52 47 31 32 01 00 00 00 00 00 00 0b");
 
     ImageDataHeader header{};
 
@@ -156,7 +156,7 @@ TEST(protocol_image_header_vector)
     header.height = 3040;
     header.stride = 6112;
     header.pixel_format = 0x32314752;
-    header.format_modifier = 0x0A00000000000001;
+    header.format_modifier = 0x0B00000000000001;
 
     CHECK(bytesOf(header) == bytes);
 
@@ -170,7 +170,7 @@ TEST(protocol_image_header_vector)
     CHECK_EQ(decoded.bytesused, uint32_t{18580480});
     CHECK_EQ(decoded.analogue_gain, 2.0f);
     CHECK_EQ(decoded.stride, uint32_t{6112});
-    CHECK_EQ(decoded.format_modifier, uint64_t{0x0A00000000000001});
+    CHECK_EQ(decoded.format_modifier, uint64_t{0x0B00000000000001});
 }
 
 
