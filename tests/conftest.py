@@ -24,9 +24,12 @@ from typing import Protocol
 import pytest
 
 REPOSITORY = Path(__file__).resolve().parents[1]
+TESTS = Path(__file__).resolve().parent
 
-if str(REPOSITORY) not in sys.path:
-    sys.path.insert(0, str(REPOSITORY))
+# The repository, for client_api; and this folder, for proxy.py, whatever pytest's import mode.
+for folder in (REPOSITORY, TESTS):
+    if str(folder) not in sys.path:
+        sys.path.insert(0, str(folder))
 
 from client_api import (ConnectionConfig, ControlClient, DataClient, Message, MessageClient,  # noqa: E402
                         parse_status_text)
