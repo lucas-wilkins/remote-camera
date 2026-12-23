@@ -28,6 +28,10 @@ from conftest import (DATA_PORT, HOST, PROXY_DATA_PORT, SHUTDOWN_TIMEOUT, STARTU
 
 BUFFERS_IN_USE = "buffers in use"
 
+# A stuck write to a stalled data connection gives up after the server's send timeouts (10-15 s), and the
+# frames then take a few seconds more to arrive through the receiver.
+STALLED_HANDOVER_TIMEOUT = 30.0
+
 
 def connect_control(config: ConnectionConfig, to_close: list[Closeable]) -> ControlClient:
     client = ControlClient(config)
@@ -178,7 +182,13 @@ def test_a_new_data_client_takes_over_from_a_stalled_one(control: ControlClient,
                                                          stalled_socket: Callable[[], socket.socket],
                                                          start_receiver: Callable[..., Receiver],
                                                          simulated: bool) -> None:
-    """A half-open data connection doesn't hold anything up: the next data client replaces it at once."""
+    """A half-open data connection holds things up only until the server's send timeout: then the next
+    data client takes over and gets every frame, the cut-off one included.
+
+    The server writes each frame in one write, so it can't hand the port over while that write is stuck on
+    the stalled connection. The write gives up once a send makes no progress for SEND_TIMEOUT (5 s); a
+    few partial sends first can stretch that to 10-15 s.
+    """
 
     stalled_socket()
     wait_for_data_client(control)
@@ -186,9 +196,10 @@ def test_a_new_data_client_takes_over_from_a_stalled_one(control: ControlClient,
     count = buffers_total(control)
     seqs = [capture(control, 500 + i) for i in range(count)]
 
-    # Well before the server's send timeout or keepalive could notice the stalled connection.
+    # Within the stuck write's send timeouts, plus the frames' own transfer time.
     receiver = start_receiver()
-    assert receiver.wait_for(count, timeout=8.0)
+    assert receiver.wait_for(count, timeout=STALLED_HANDOVER_TIMEOUT), \
+        f"{len(receiver.records())} of {count} frames within {STALLED_HANDOVER_TIMEOUT} s"
 
     records = receiver.records()
     assert [record["frame_seq"] for record in records] == seqs

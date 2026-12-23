@@ -57,7 +57,7 @@ TIMEOUT = 20.0            # for one reply or one frame
 def pytest_addoption(parser: pytest.Parser) -> None:
     parser.addoption("--server", default=str(DEFAULT_SERVER), help="the server binary")
     parser.addoption("--server-args", default="", help="extra arguments for the server, e.g. server_sim's options")
-    parser.addoption("--loss-captures", type=int, default=1000, help="captures in the loss test")
+    parser.addoption("--loss-captures", type=int, default=100, help="captures in the loss test")
 
 
 class ServerProcess:

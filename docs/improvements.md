@@ -346,7 +346,7 @@ The API's fake server and a small Python test script can run these by hand or in
 |---|---|
 | Kill the data client partway through a frame, then reconnect | The same frame is resent from its start (`attempt` = 1), then the rest follow in order; nothing is missing |
 | Drop the data link after a frame is fully written but before its ack | Frame is resent on reconnect; the client spots the duplicate, acknowledges it and keeps one copy |
-| Reconnect the data client while its old connection is still open (half-open) | New client replaces the old one at once and receives all outstanding frames |
+| Reconnect the data client while its old connection is still open (half-open) | New client replaces the old one once the server's write to the old connection times out (10–15 s, as frames are written in one write), and receives all outstanding frames |
 | Pull the network cable or turn off Wi-Fi for 30 s during a burst of captures, then restore it | Both sides notice within the keepalive time, the clients reconnect by themselves, and all frames arrive |
 | Disconnect the control client while frames are still being sent | Data keeps flowing and acks keep being accepted; on reconnect the control client gets the camera state, and `STATUS` shows what is still outstanding |
 | Disconnect the data client while the control client keeps capturing | Captures are accepted and held; they all arrive once the data client reconnects |
