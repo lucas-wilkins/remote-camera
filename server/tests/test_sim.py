@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests of the whole server against its simulated camera (server_sim), on the PC (docs/execution.md, stages 7, 8).
+"""Tests of the whole server against its simulated camera (server_sim), on the PC.
 
 Each test starts its own server_sim with the options it needs, on ports of its own:
   - no camera at first, then the camera appears; captures refused with the reason meanwhile;

@@ -1,5 +1,5 @@
 //
-// Pi check for the real camera code (docs/execution.md, stage 7). Run on the Raspberry Pi, with the camera
+// Pi check for the real camera code (the camera group in server/tests/pi_checks.py). Run on the Raspberry Pi, with the camera
 // attached and nothing else using it:
 //
 //     server/build/camera_cycle_check [cycles]

@@ -2,17 +2,19 @@
 """Automated Pi checks for the server (docs/execution.md §6). Run on the Raspberry Pi, with the camera
 attached and no other copy of the server running.
 
-Stage 4 checks:
+The checks come in groups; --group runs one of them (default: all).
+
+lifecycle:
   1. The message client is killed mid-session, and the server keeps running.
   2. The server is restarted straight after stopping, and binds (perhaps after a retry).
   3. SIGTERM and SIGINT (Ctrl-C) both shut it down cleanly, and the next run starts normally.
 
-Stage 5 checks (check 4, turning the client machine's network off, needs a second machine and stays manual):
+connections (turning the client machine's network off needs a second machine, and is done by hand):
   1. Each of the three sockets is disconnected and reconnected, and each port takes the new client.
   2. A second listener on the message port receives the messages too.
   3. The data client is killed while a frame is being sent; after reconnecting, a capture works.
 
-Stage 6 checks:
+buffers:
   1. 3 frames (or one per buffer, if there are fewer) are captured with the data client disconnected; once
      it connects, all arrive, in order.
   2. The data client is killed part way through a frame; after reconnecting, that frame arrives again, whole.
@@ -20,7 +22,7 @@ Stage 6 checks:
      buffer is free again.
   4. 200 captures in a row leave every buffer free: nothing leaks.
 
-Stage 7 checks (the camera stays attached; nothing needs unplugging):
+camera (the camera stays attached; nothing needs unplugging):
   1. camera_cycle_check opens and closes the real camera 5 times in one process, as the server does when it
      reopens a lost camera: every buffer comes back exactly once, including when stopped with all of them
      queued; nothing comes back after stop(); and nothing is left open or mapped after each close.
@@ -30,7 +32,7 @@ Stage 7 checks (the camera stays attached; nothing needs unplugging):
   3. That program is stopped: the server opens the camera by itself, and a capture arrives. Then it shuts
      down cleanly.
 
-Stage 8 checks (protocol v1):
+protocol:
   1. A frame's buffer stays in use until the frame is acknowledged, and is freed by the acknowledgement,
      which is reported as FRAME_DELIVERED.
   2. A frame received in full but not acknowledged is sent again, whole, after the data client reconnects,
@@ -39,15 +41,15 @@ Stage 8 checks (protocol v1):
      camera's format), and the exposure and gain it was taken with. A new exposure or gain takes up to 2
      frames to come into effect, so up to 2 extra frames are captured until one has the new values.
 
-Stage 9 checks (the rest of stage 9's Pi check is manual, or tests/pi_loss_test.py):
-  4. Ctrl-C with frames outstanding and a data client connected: the server says it is waiting, delivers them
+drain (losing nothing across two machines is tests/pi_loss_test.py, run by hand):
+  1. Ctrl-C with frames outstanding and a data client connected: the server says it is waiting, delivers them
      all, then exits cleanly.
 
 On the PC, run against server_sim, passing its options with --server-args, e.g.
   --server server/build-wsl/server_sim --server-args="--sim-frame-bytes 18580480"
-  --stage 7 --server server/build-wsl/server_sim --server-args="--sim-fail-opens 10"
-(check 7.1 needs the real camera and is skipped; the first 10 opens failing stands in for the held camera. On the
-PC stage 7 runs on its own, as its server_sim options differ from the other stages'.)
+  --group camera --server server/build-wsl/server_sim --server-args="--sim-fail-opens 10"
+(camera check 1 needs the real camera and is skipped; the first 10 opens failing stands in for the held camera.
+On the PC the camera group runs on its own, as its server_sim options differ from the other groups'.)
 
 Speaks protocol v1 (docs/protocol.md) through wire.py, on raw sockets with the standard library only.
 """
@@ -312,17 +314,17 @@ def run_one_server(prefix: str, binary: Path, log_path: Path, checks: list[Calla
             server.kill()
 
 
-# Stage 4
+# Lifecycle: start, signals, restart
 
 
 def message_client_killed_check(server: Server, session: Session) -> Result:
     """Kill the message client mid-session, then make the server write replies to the dead connection."""
 
-    name = "4.1 message client killed mid-session; server keeps running"
+    name = "lifecycle 1 message client killed mid-session; server keeps running"
 
     close_abruptly(session.messages.sock)
 
-    # Each STATUS reply is written to the dead connection. Before stage 4 this raised SIGPIPE.
+    # Each STATUS reply is written to the dead connection, which must not raise SIGPIPE.
     try:
         for _ in range(5):
             session.send_command(Command.STATUS)
@@ -343,13 +345,13 @@ def message_client_killed_check(server: Server, session: Session) -> Result:
     return Result(name, True, "still running; a reconnected message client is served")
 
 
-def run_stage4(binary: Path, log_dir: Path) -> list[Result]:
+def run_lifecycle(binary: Path, log_dir: Path) -> list[Result]:
     results: list[Result] = []
     server: Server | None = None
 
     try:
         # First run: the message client is killed mid-session, then stop with SIGTERM.
-        started, server, session = start_check("4 first start", binary, log_dir / "pi_check_stage4_run1.log")
+        started, server, session = start_check("lifecycle first start", binary, log_dir / "pi_check_lifecycle_run1.log")
         results.append(started)
 
         if session is None:
@@ -359,35 +361,35 @@ def run_stage4(binary: Path, log_dir: Path) -> list[Result]:
             results.append(message_client_killed_check(server, session))
 
         except CHECK_ERRORS as error:
-            results.append(Result("4.1 message client killed mid-session", False, f"{type(error).__name__}: {error}"))
+            results.append(Result("lifecycle 1 message client killed mid-session", False, f"{type(error).__name__}: {error}"))
 
-        results.append(stop_check("4.3a SIGTERM gives a clean shutdown", server, session, signal.SIGTERM,
+        results.append(stop_check("lifecycle 3a SIGTERM gives a clean shutdown", server, session, signal.SIGTERM,
                                   "SIGTERM"))
 
         # Second run, straight away: the port's last connections are still closing.
-        started, server, session = start_check("4.2 restart straight after stopping binds", binary,
-                                               log_dir / "pi_check_stage4_run2.log")
+        started, server, session = start_check("lifecycle 2 restart straight after stopping binds", binary,
+                                               log_dir / "pi_check_lifecycle_run2.log")
         results.append(started)
 
         if session is None:
             return results
 
-        results.append(stop_check("4.3b SIGINT (Ctrl-C) gives a clean shutdown", server, session, signal.SIGINT,
+        results.append(stop_check("lifecycle 3b SIGINT (Ctrl-C) gives a clean shutdown", server, session, signal.SIGINT,
                                   "SIGINT"))
 
         # Third run: after a Ctrl-C shutdown, the camera and ports are free again.
-        started, server, session = start_check("4.3c next run after Ctrl-C starts normally", binary,
-                                               log_dir / "pi_check_stage4_run3.log")
+        started, server, session = start_check("lifecycle 3c next run after Ctrl-C starts normally", binary,
+                                               log_dir / "pi_check_lifecycle_run3.log")
         results.append(started)
 
         if session is not None:
-            results.append(stop_check("4 final SIGTERM shutdown", server, session, signal.SIGTERM, "SIGTERM"))
+            results.append(stop_check("lifecycle final SIGTERM shutdown", server, session, signal.SIGTERM, "SIGTERM"))
 
         return results
 
     except CHECK_ERRORS as error:
         # A connection failing outside a check, most likely because the server has gone.
-        results.append(Result("4 unexpected network error", False, str(error)))
+        results.append(Result("lifecycle unexpected network error", False, str(error)))
         return results
 
     finally:
@@ -395,13 +397,13 @@ def run_stage4(binary: Path, log_dir: Path) -> list[Result]:
             server.kill()
 
 
-# Stage 5
+# Connections: reconnecting and several listeners
 
 
 def reconnect_each_port_check(session: Session) -> Result:
     """Close each client in turn, reconnect it, and check the port serves the new one."""
 
-    name = "5.1 each port takes a new client after a disconnect"
+    name = "connections 1 each port takes a new client after a disconnect"
 
     session.reconnect_control()
     session.status()
@@ -425,7 +427,7 @@ def reconnect_each_port_check(session: Session) -> Result:
 def second_listener_check(session: Session) -> Result:
     """Connect a second message client and check both receive the same reply."""
 
-    name = "5.2 a second message listener receives messages too"
+    name = "connections 2 a second message listener receives messages too"
 
     second = MessageListener(HOST, MESSAGE_PORT, 0x5ECD)
 
@@ -450,7 +452,7 @@ def second_listener_check(session: Session) -> Result:
 def killed_mid_frame_check(session: Session) -> Result:
     """Kill the data client part way through a frame, reconnect, and capture again."""
 
-    name = "5.3 data client killed mid-frame; capture works after reconnecting"
+    name = "connections 3 data client killed mid-frame; capture works after reconnecting"
 
     session.capture(301)
     receive_part_of_frame(session)
@@ -467,20 +469,20 @@ def killed_mid_frame_check(session: Session) -> Result:
     return Result(name, True, f"frame {received.image_id} received in full ({received.bytesused} bytes)")
 
 
-def run_stage5(binary: Path, log_dir: Path) -> list[Result]:
-    return run_one_server("5", binary, log_dir / "pi_check_stage5.log",
+def run_connections(binary: Path, log_dir: Path) -> list[Result]:
+    return run_one_server("connections", binary, log_dir / "pi_check_connections.log",
                           [reconnect_each_port_check, second_listener_check, killed_mid_frame_check])
 
 
-# Stage 6
+# Buffers: holding, resending and freeing frames
 
 
 def held_until_connected_check(session: Session) -> Result:
     """Capture with no data client, then connect one."""
 
-    name = "6.1 frames captured with no data client arrive, in order, once it connects"
+    name = "buffers 1 frames captured with no data client arrive, in order, once it connects"
 
-    # No more than the server has buffers for: the next one would be refused, which is check 6.3.
+    # No more than the server has buffers for: the next one would be refused, which is check 3.
     total = buffer_counts(session).total
     image_ids = [601, 602, 603][:total]
 
@@ -505,7 +507,7 @@ def held_until_connected_check(session: Session) -> Result:
 def resent_after_kill_check(session: Session) -> Result:
     """Kill the data client part way through a frame, reconnect, and check that frame comes again first."""
 
-    name = "6.2 a frame cut off by a killed data client arrives again, whole"
+    name = "buffers 2 a frame cut off by a killed data client arrives again, whole"
 
     session.capture(611)
     cut = receive_part_of_frame(session)
@@ -529,7 +531,7 @@ def resent_after_kill_check(session: Session) -> Result:
 def refused_when_full_check(session: Session) -> Result:
     """Capture with no data client until refused, then reconnect and collect everything."""
 
-    name = "6.3 captures refused once every buffer is full; all delivered after reconnecting"
+    name = "buffers 3 captures refused once every buffer is full; all delivered after reconnecting"
 
     session.close_data()
     time.sleep(SETTLE)
@@ -573,7 +575,7 @@ def refused_when_full_check(session: Session) -> Result:
 def no_leak_check(session: Session) -> Result:
     """200 captures, each received before the next, then check every buffer is free."""
 
-    name = "6.4 200 captures in a row leave every buffer free"
+    name = "buffers 4 200 captures in a row leave every buffer free"
 
     for image_id in range(1000, 1200):
         reply = session.capture(image_id)
@@ -602,13 +604,13 @@ def recover(session: Session) -> None:
     session.drain_frames(FRAME_TIMEOUT)
 
 
-def run_stage6(binary: Path, log_dir: Path) -> list[Result]:
-    return run_one_server("6", binary, log_dir / "pi_check_stage6.log",
+def run_buffers(binary: Path, log_dir: Path) -> list[Result]:
+    return run_one_server("buffers", binary, log_dir / "pi_check_buffers.log",
                           [held_until_connected_check, resent_after_kill_check, refused_when_full_check,
                            no_leak_check], recover)
 
 
-# Stage 7
+# Camera: reopening, and a camera held elsewhere
 
 
 NO_CAMERA_RUN = 10.0        # long enough for several open retries
@@ -629,7 +631,7 @@ def is_sim(binary: Path) -> bool:
 def cycle_check(binary: Path, log_dir: Path) -> Result:
     """Run camera_cycle_check, built next to the server, and keep its output."""
 
-    name = f"7.1 the real camera opens and closes {CYCLES} times, and every buffer comes back"
+    name = f"camera 1 the real camera opens and closes {CYCLES} times, and every buffer comes back"
     cycler = binary.parent / "camera_cycle_check"
 
     if not cycler.is_file():
@@ -641,7 +643,7 @@ def cycle_check(binary: Path, log_dir: Path) -> Result:
     except subprocess.TimeoutExpired:
         return Result(name, False, f"did not finish within {CYCLE_TIMEOUT:.0f} s")
 
-    (log_dir / "pi_check_stage7_cycles.log").write_text(done.stdout + done.stderr)
+    (log_dir / "pi_check_camera_cycles.log").write_text(done.stdout + done.stderr)
 
     lines = [line for line in done.stdout.splitlines() if line.strip()]
     failures = [line for line in lines if line.startswith("FAIL")]
@@ -691,7 +693,7 @@ def stop_holder(holder: subprocess.Popen[bytes]) -> None:
 def no_camera_check(server: Server, session: Session) -> Result:
     """The server keeps running with no camera, says so unprompted, and refuses captures with a reason."""
 
-    name = "7.2 with the camera held elsewhere the server stays up, says so unprompted, and refuses captures"
+    name = "camera 2 with the camera held elsewhere the server stays up, says so unprompted, and refuses captures"
 
     time.sleep(NO_CAMERA_RUN)
 
@@ -744,7 +746,7 @@ def latest_camera_news(server: Server, session: Session) -> str:
 def camera_returns_check(server: Server, session: Session) -> Result:
     """Once the camera is free, the server opens it by itself, and a capture arrives."""
 
-    name = "7.3 once the camera is free the server opens it by itself, and a capture arrives"
+    name = "camera 3 once the camera is free the server opens it by itself, and a capture arrives"
 
     started = time.monotonic()
 
@@ -768,7 +770,7 @@ def camera_returns_check(server: Server, session: Session) -> Result:
     return Result(name, True, f"open after {seconds:.0f} s; frame of {header.bytesused} bytes received")
 
 
-def run_stage7(binary: Path, log_dir: Path) -> list[Result]:
+def run_camera(binary: Path, log_dir: Path) -> list[Result]:
     results: list[Result] = []
 
     # 7.1: the real camera on its own, before anything else has it.
@@ -777,22 +779,22 @@ def run_stage7(binary: Path, log_dir: Path) -> list[Result]:
     else:
         results.append(cycle_check(binary, log_dir))
 
-    # 7.2 and 7.3: on the Pi another program holds the camera; server_sim's --sim-fail-opens stands in for it.
+    # Checks 2 and 3: on the Pi another program holds the camera; server_sim's --sim-fail-opens stands in for it.
     holder: subprocess.Popen[bytes] | None = None
     server: Server | None = None
 
     if not is_sim(binary):
-        started_holder = start_holder(log_dir / "pi_check_stage7_holder.log")
+        started_holder = start_holder(log_dir / "pi_check_camera_holder.log")
 
         if isinstance(started_holder, str):
-            results.append(Result("7.2 camera held by another program", False, started_holder))
+            results.append(Result("camera 2 camera held by another program", False, started_holder))
             return results
 
         holder = started_holder
 
     try:
-        started, server, session = start_check("7 start while the camera is held elsewhere", binary,
-                                               log_dir / "pi_check_stage7.log")
+        started, server, session = start_check("camera start while the camera is held elsewhere", binary,
+                                               log_dir / "pi_check_camera.log")
         results.append(started)
 
         if session is None:
@@ -807,14 +809,14 @@ def run_stage7(binary: Path, log_dir: Path) -> list[Result]:
             results.append(camera_returns_check(server, session))
 
         except CHECK_ERRORS as error:
-            results.append(Result("7 camera checks", False, f"{type(error).__name__}: {error}"))
+            results.append(Result("camera checks", False, f"{type(error).__name__}: {error}"))
 
-        results.append(stop_check("7 SIGTERM shutdown", server, session, signal.SIGTERM, "SIGTERM"))
+        results.append(stop_check("camera SIGTERM shutdown", server, session, signal.SIGTERM, "SIGTERM"))
 
         return results
 
     except CHECK_ERRORS as error:
-        results.append(Result("7 unexpected network error", False, str(error)))
+        results.append(Result("camera unexpected network error", False, str(error)))
         return results
 
     finally:
@@ -825,13 +827,13 @@ def run_stage7(binary: Path, log_dir: Path) -> list[Result]:
             stop_holder(holder)
 
 
-# Stage 8
+# Protocol: acknowledgements, resends and frame headers
 
 
 def ack_releases_buffer_check(session: Session) -> Result:
     """A frame's buffer is held until its acknowledgement, and freed by it."""
 
-    name = "8.1 a buffer stays in use until its frame is acknowledged, and is freed by the acknowledgement"
+    name = "protocol 1 a buffer stays in use until its frame is acknowledged, and is freed by the acknowledgement"
 
     reply = session.capture(801)
 
@@ -861,7 +863,7 @@ def ack_releases_buffer_check(session: Session) -> Result:
 def unacknowledged_resent_check(session: Session) -> Result:
     """A frame received but not acknowledged is sent again after the data client reconnects."""
 
-    name = "8.2 a frame received but not acknowledged is sent again, whole, after reconnecting"
+    name = "protocol 2 a frame received but not acknowledged is sent again, whole, after reconnecting"
 
     session.capture(811)
     first, first_body = session.receive_frame(acknowledge=False)
@@ -894,7 +896,7 @@ def fourcc_text(value: int) -> str:
 def header_describes_frame_check(session: Session) -> Result:
     """The frame header carries the image's layout and the settings it was taken with."""
 
-    name = "8.3 each frame's header describes the image and the settings it was taken with"
+    name = "protocol 3 each frame's header describes the image and the settings it was taken with"
 
     session.set_exposure(12_345)
     session.set_gain(1.5)
@@ -938,22 +940,22 @@ def header_describes_frame_check(session: Session) -> Result:
                               f"gain {header.analogue_gain:.2f}, in effect from frame {len(taken)} after the change")
 
 
-def run_stage8(binary: Path, log_dir: Path) -> list[Result]:
-    return run_one_server("8", binary, log_dir / "pi_check_stage8.log",
+def run_protocol(binary: Path, log_dir: Path) -> list[Result]:
+    return run_one_server("protocol", binary, log_dir / "pi_check_protocol.log",
                           [ack_releases_buffer_check, unacknowledged_resent_check, header_describes_frame_check],
                           recover)
 
 
-# Stage 9
+# Drain: Ctrl-C with frames outstanding
 
 
 def drain_on_ctrl_c_check(binary: Path, log_dir: Path) -> list[Result]:
     """Ctrl-C while frames are held: the server waits for the data client to take them all, then exits."""
 
-    name = "9.4 Ctrl-C with frames outstanding: the server delivers them all, then exits cleanly"
+    name = "drain 1 Ctrl-C with frames outstanding: the server delivers them all, then exits cleanly"
     results: list[Result] = []
 
-    started, server, session = start_check("9 start", binary, log_dir / "pi_check_stage9.log")
+    started, server, session = start_check("drain start", binary, log_dir / "pi_check_drain.log")
     results.append(started)
 
     try:
@@ -1022,16 +1024,23 @@ def drain_on_ctrl_c_check(binary: Path, log_dir: Path) -> list[Result]:
         server.kill()
 
 
-def run_stage9(binary: Path, log_dir: Path) -> list[Result]:
+def run_drain(binary: Path, log_dir: Path) -> list[Result]:
     return drain_on_ctrl_c_check(binary, log_dir)
+
+
+# Every group of checks, in the order "all" runs them.
+GROUPS: dict[str, Callable[[Path, Path], list[Result]]] = {
+    "lifecycle": run_lifecycle, "connections": run_connections, "buffers": run_buffers, "camera": run_camera,
+    "protocol": run_protocol, "drain": run_drain,
+}
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--server", type=Path, default=Path("server/build/server"), help="the server binary")
     parser.add_argument("--logs", type=Path, default=Path("/tmp"), help="folder for the server's log files")
-    parser.add_argument("--stage", choices=["4", "5", "6", "7", "8", "9", "all"], default="all",
-                        help="which stage's checks to run (default: all of them)")
+    parser.add_argument("--group", choices=[*GROUPS, "all"], default="all",
+                        help="which group of checks to run (default: all of them)")
     parser.add_argument("--server-args", default="", help="extra arguments for the server, e.g. server_sim's options")
     args = parser.parse_args()
 
@@ -1046,14 +1055,10 @@ def main() -> int:
         print(f"Something is already listening on port(s) {busy}. Stop any running server first.")
         return 2
 
-    stages: dict[str, Callable[[Path, Path], list[Result]]] = {
-        "4": run_stage4, "5": run_stage5, "6": run_stage6, "7": run_stage7, "8": run_stage8, "9": run_stage9,
-    }
-
     results: list[Result] = []
 
-    for stage, run in stages.items():
-        if args.stage in (stage, "all"):
+    for group, run in GROUPS.items():
+        if args.group in (group, "all"):
             results += run(args.server, args.logs)
 
     print()

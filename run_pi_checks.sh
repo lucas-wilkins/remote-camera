@@ -15,12 +15,12 @@ if ! cmake -S server -B server/build; then
     exit 1
 fi
 
-# Build the server, and the program that opens and closes the camera repeatedly (stage 7 checks)
+# Build the server, and the program that opens and closes the camera repeatedly (the camera checks)
 if ! cmake --build server/build --target server camera_cycle_check; then
     echo "Build failed. Exiting."
     exit 1
 fi
 
 # Run the checks
-# Any arguments are passed on, for example --stage 7
+# Any arguments are passed on, for example --group camera
 python3 server/tests/pi_checks.py --server server/build/server "$@"

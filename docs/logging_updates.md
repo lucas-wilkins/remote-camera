@@ -4,7 +4,7 @@ A plan for making every line the server prints say where it came from, the way t
 
 ## 1. What the log looks like today
 
-From a stage 6 Pi log, plus the current code:
+From a Pi log, plus the current code:
 
 ```
 [5:04:28.407599114] [2827]  INFO Camera camera_manager.cpp:340 libcamera v0.8.0+rpt20261104
@@ -71,7 +71,7 @@ void log(LogLevel level, std::string_view source, std::string_view text);
 
 - **One mutex, one stream, a flush after every line.** That fixes interleaving and lost lines (§1, items 5 and 6). One stream means stdout or stderr for everything (§7).
 - **`TCPServer` calls `log(level, name_, …)`** in place of its `std::cout` / `std::cerr` lines. Its output looks the same as now.
-- **`Main::report()` stays: it logs and pushes.** The log line gets source `Camera` or `Server`, and its level comes from the `INFO` / `ERROR` it pushes. The pushed text doesn't change: the `INFO:` / `ERROR:` prefix is part of what message clients receive, and stage 8 replaces it with the v1 `status` field. So the log and the message port can word the same event slightly differently.
+- **`Main::publish()` stays: it logs and pushes.** The log line gets source `Camera` or `Server`, and its level comes from the message's `status` field (`INFO` / `ERROR`). The pushed text doesn't change: message clients get the level from `status`, not from the text. So the log and the message port can word the same event slightly differently.
 
 ## 4. Sending libcamera's messages through it
 
@@ -101,7 +101,7 @@ The line parser is plain string code, so it can be unit-tested in `server_tests`
 
 | Today | Where | Becomes |
 |---|---|---|
-| `INFO: Camera opened …`, `ERROR: No camera …`, `ERROR: Camera lost …`, `ERROR: Frame for image ID …`, `INFO: Camera released …` | `Main::report()` | `Camera`, level from the prefix; pushed text unchanged |
+| `INFO: Camera opened …`, `ERROR: No camera …`, `ERROR: Camera lost …`, `ERROR: Frame for image ID …`, `INFO: Camera released …` | `Main::publish()` | `Camera`, level from the message's `status`; pushed text unchanged |
 | `ERROR: No camera …` repeated on a retry (log only) | `Main::tryOpen` | `Camera`, `ERROR`, or `DEBUG` so a long outage doesn't fill the log (§7) |
 | `ERROR: Camera supervisor: …` | `Main::supervise` | `Camera`, `ERROR` |
 | `Error handling a completed frame: …` | `Main::frameCompleted` | `Camera`, `ERROR` |
