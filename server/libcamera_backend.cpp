@@ -43,14 +43,19 @@ std::string LibcameraBackend::open()
     if (const int ret = cameraManager_->start(); ret < 0)
         return fail(std::format("the camera manager failed to start: {}", std::strerror(-ret)));
 
-    // Find and acquire the camera.
-    const std::vector<std::shared_ptr<libcamera::Camera>> cameras = cameraManager_->cameras();
+    // Find the camera. The list is dropped straight away: close() destroys the manager, and nothing but
+    // camera_ (which close() resets first) may still refer to one of its cameras by then.
+    {
+        const std::vector<std::shared_ptr<libcamera::Camera>> cameras = cameraManager_->cameras();
 
-    if (cameras.empty())
+        if (!cameras.empty())
+            camera_ = cameras[0];
+    }
+
+    if (!camera_)
         return fail("no cameras found");
 
-    camera_ = cameras[0];
-
+    // Acquire it.
     if (const int ret = camera_->acquire(); ret < 0)
         return fail(std::format("acquire() failed: {}", std::strerror(-ret)));
 
