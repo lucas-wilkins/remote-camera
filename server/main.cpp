@@ -553,6 +553,11 @@ private:
             warmUpSucceeded = false;
             warmUpDiscarded = 0;
             warmUpOutstanding = camera->bufferCount();
+
+            warmUpStartup = 0;
+            warmUpErrors = 0;
+            warmUpCancelled = 0;
+            warmUpQueueError.clear();
         }
 
         warmingUp = true;
@@ -585,6 +590,17 @@ private:
                 failure = "the camera did not return its frames in time";
             else if (failure.empty() && !warmUpSucceeded)
                 failure = "no normal frame from the camera";
+
+            if (!failure.empty())
+            {
+                failure += std::format(" ({} startup, {} error and {} cancelled frames",
+                    warmUpStartup, warmUpErrors, warmUpCancelled);
+
+                if (!warmUpQueueError.empty())
+                    failure += std::format("; requeueing failed: {}", warmUpQueueError);
+
+                failure += ")";
+            }
         }
 
         // On failure, warmingUp stays set until the caller has stopped the camera, so anything still
@@ -607,11 +623,22 @@ private:
         else
             warmUpDiscarded++;
 
+        if (completion.result == FrameResult::Startup)
+            warmUpStartup++;
+        else if (completion.result == FrameResult::Error)
+            warmUpErrors++;
+        else if (completion.result == FrameResult::Cancelled)
+            warmUpCancelled++;
+
         // Not yet settled: run this buffer again. Cancelled means the camera is stopping.
         if (!warmUpSucceeded && completion.result != FrameResult::Cancelled)
         {
-            if (camera->queue(completion.buffer, settings(0)).empty())
+            const std::string error = camera->queue(completion.buffer, settings(0));
+
+            if (error.empty())
                 return;
+
+            warmUpQueueError = error;
         }
 
         if (warmUpOutstanding > 0)
@@ -854,6 +881,12 @@ private:
     bool warmUpSucceeded = false;
     size_t warmUpOutstanding = 0;
     size_t warmUpDiscarded = 0;
+
+    // What the frames that weren't normal came back as, for the error when warm-up fails.
+    size_t warmUpStartup = 0;
+    size_t warmUpErrors = 0;
+    size_t warmUpCancelled = 0;
+    std::string warmUpQueueError;
 };
 
 

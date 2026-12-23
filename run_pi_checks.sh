@@ -22,4 +22,5 @@ if ! cmake --build server/build --target server camera_cycle_check; then
 fi
 
 # Run the checks
-python3 server/tests/pi_checks.py --server server/build/server
+# Any arguments are passed on, for example --stage 7
+python3 server/tests/pi_checks.py --server server/build/server "$@"
