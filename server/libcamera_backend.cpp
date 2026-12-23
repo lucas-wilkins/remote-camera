@@ -125,8 +125,17 @@ std::string LibcameraBackend::open()
 
     started_ = true;
 
-    description_ = std::format("{} x {}, {}, stride {}, {} buffers",
-        cfg.size.width, cfg.size.height, cfg.pixelFormat.toString(), cfg.stride, buffers.size());
+    format_ = StreamFormat{
+        cfg.size.width,
+        cfg.size.height,
+        cfg.stride,
+        cfg.pixelFormat.fourcc(),
+        cfg.pixelFormat.modifier(),
+    };
+
+    description_ = std::format("{} x {}, {} (fourcc 0x{:08X}, modifier 0x{:016X}), stride {}, {} buffers",
+        cfg.size.width, cfg.size.height, cfg.pixelFormat.toString(), format_.pixelFormat, format_.modifier,
+        cfg.stride, buffers.size());
 
     return "";
 }
@@ -210,6 +219,7 @@ void LibcameraBackend::close()
     acquired_ = false;
     camera_.reset();
 
+    format_ = StreamFormat{};
     description_.clear();
 }
 
@@ -245,6 +255,12 @@ size_t LibcameraBackend::bufferCount() const
 const std::vector<std::span<const std::byte>>& LibcameraBackend::planes(int buffer) const
 {
     return planes_[buffer];
+}
+
+
+StreamFormat LibcameraBackend::format() const
+{
+    return format_;
 }
 
 
@@ -307,6 +323,9 @@ void LibcameraBackend::requestCompleted(libcamera::Request* request)
 
     if (const auto value = metadata.get(libcamera::controls::ExposureTime))
         completion.info.exposure = *value;
+
+    if (const auto value = metadata.get(libcamera::controls::AnalogueGain))
+        completion.info.gain = *value;
 
     onComplete(completion);
 }

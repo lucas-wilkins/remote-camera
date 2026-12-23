@@ -6,15 +6,17 @@
 #include <condition_variable>
 #include <mutex>
 #include <numeric>
+#include <unordered_map>
+#include <unordered_set>
 
 #include "lib/cxxopts.hpp"
 
 #include "camera_backend.h"
 #include "constants.h"
 #include "pending_frames.h"
+#include "protocol.h"
 #include "servers.h"
 #include "rc_utils.h"
-#include "serialisation.h"
 
 // server_sim is this file built with REMOTE_CAMERA_SIM: the same server, with a simulated camera.
 #ifdef REMOTE_CAMERA_SIM
@@ -24,17 +26,34 @@
 #endif
 
 
+using protocol::FrameStatus;
+using protocol::Message;
+using protocol::MessageEvent;
+using protocol::MessageStatus;
+
+
 /*
- * The data port: sends each frame in the pending list, oldest first, as a header and the plane data
- * straight from its camera buffer.
+ * What the server keeps about the frame in each buffer, for its data header: how it came out of the
+ * camera, and the camera's metadata for it.
+ */
+struct FrameRecord
+{
+    FrameStatus status = FrameStatus::Ok;
+    FrameInfo info;
+};
+
+
+/*
+ * The data port: sends each frame in the pending list, oldest first, as a v1 header and the plane data
+ * straight from its camera buffer. A frame that failed in the camera is sent as a header alone.
  */
 class DataServer : public FrameSendServer<int>
 {
 public:
 
-    // camera and infos belong to Main. A frame's buffer and info stay valid while it is pending.
-    DataServer(int port, Frames& frames, const CameraBackend& camera, const std::vector<FrameInfo>& infos)
-        : FrameSendServer(port, frames, "Data"), camera_(camera), infos_(infos) {}
+    // camera and records belong to Main. A frame's buffer and record stay valid while it is pending.
+    DataServer(int port, Frames& frames, const CameraBackend& camera, const std::vector<FrameRecord>& records)
+        : FrameSendServer(port, frames, "Data"), camera_(camera), records_(records) {}
 
     ~DataServer() override
     {
@@ -49,27 +68,48 @@ protected:
      */
     bool sendFrame(const Frame& frame) override
     {
-        std::cout << std::format("Sending frame {} (image ID {})\n", frame.frame_seq, frame.image_id);
-
         try
         {
-            const ImageDataHeader header = makeHeader(frame);
+            const FrameRecord& record = records_[frame.handle];
+            const std::vector<std::span<const std::byte>>& planes = camera_.planes(frame.handle);
 
+            // The body is the planes, cut to what the camera says it wrote; nothing for a failed frame.
+            size_t body = 0;
+
+            if (record.status == FrameStatus::Ok)
+            {
+                for (const std::span<const std::byte>& plane : planes)
+                    body += plane.size();
+
+                body = std::min<size_t>(body, record.info.bytesused);
+            }
+
+            std::cout << std::format("Data server: sending frame {} (image ID {}, attempt {}, {} bytes)\n",
+                frame.frame_seq, frame.image_id, frame.attempt, body);
+
+            const protocol::ImageDataHeader header = makeHeader(frame, record, body);
             write_all_bytes(getClientFd(), std::as_bytes(std::span{&header, 1}));
 
             // The planes, straight from the buffer's mapping
-            for (const std::span<const std::byte>& plane : camera_.planes(frame.handle))
-                write_all_bytes(getClientFd(), plane);
+            size_t left = body;
+
+            for (const std::span<const std::byte>& plane : planes)
+            {
+                const size_t part = std::min(left, plane.size());
+
+                write_all_bytes(getClientFd(), plane.first(part));
+                left -= part;
+            }
 
             return true;
         }
         catch (const std::exception& e)
         {
-            std::cerr << "Error sending camera data: " << e.what() << '\n';
+            std::cerr << "Data server: error sending a frame: " << e.what() << '\n';
         }
         catch (...)
         {
-            std::cerr << "Unknown error while sending camera data\n";
+            std::cerr << "Data server: unknown error sending a frame\n";
         }
 
         return false;
@@ -77,25 +117,37 @@ protected:
 
 private:
 
-    ImageDataHeader makeHeader(const Frame& frame) const
+    protocol::ImageDataHeader makeHeader(const Frame& frame, const FrameRecord& record, size_t body) const
     {
-        const FrameInfo& info = infos_[frame.handle];
+        const StreamFormat format = camera_.format();
 
-        ImageDataHeader header;
+        protocol::ImageDataHeader header{};
 
-        // ID: the client's own value (truncated to the 32 bits today's header has room for)
+        header.magic = protocol::IMAGE_MAGIC;
         header.image_id = frame.image_id;
+        header.frame_seq = frame.frame_seq;
+        header.status = static_cast<uint8_t>(record.status);
+        header.attempt = frame.attempt;
 
-        header.bytesused = info.bytesused;
-        header.timestamp = info.timestamp;
-        header.frameDuration = info.frameDuration;
-        header.exposure = info.exposure;
+        // What the camera reported for this frame; 0 where unknown.
+        header.timestamp = record.info.timestamp;
+        header.bytesused = static_cast<uint32_t>(body);
+        header.frame_duration = record.info.frameDuration;
+        header.exposure = record.info.exposure;
+        header.analogue_gain = record.info.gain;
+
+        // The stream's layout, filled in for failed frames too.
+        header.width = format.width;
+        header.height = format.height;
+        header.stride = format.stride;
+        header.pixel_format = format.pixelFormat;
+        header.format_modifier = format.modifier;
 
         return header;
     }
 
     const CameraBackend& camera_;
-    const std::vector<FrameInfo>& infos_;
+    const std::vector<FrameRecord>& records_;
 };
 
 
@@ -106,11 +158,16 @@ private:
  * The ports come up first and stay up. A supervisor thread looks after the camera:
  *  - Closed: no camera. It tries to open one every few seconds; captures are refused with the reason.
  *  - Open:   captures are taken. If the camera disconnects, it moves to Lost.
- *  - Lost:   the camera is stopped. Frames still in it are reported as failed: libcamera never returns
- *            them after a disconnect. Frames already captured are still delivered from their buffers.
- *            Once none are left, the camera is closed (its buffers freed) and it is back to Closed.
+ *  - Lost:   the camera is stopped. Frames still in it are failed (libcamera never returns them after a
+ *            disconnect) and sent to the data client as such. Frames already captured are still
+ *            delivered from their buffers. Once none are left, the camera is closed (its buffers freed)
+ *            and it is back to Closed.
  * Buffers are created when the camera opens and freed when it closes: once per run, unless the camera
  * is lost.
+ *
+ * Every frame's progress and every change in the camera's state is pushed as a message (protocol.md
+ * §5.2). A frame's events never overtake the OK reply to its CAPTURE (§4.4): until that reply has been
+ * sent, they are held back.
  */
 class Main
 {
@@ -133,13 +190,15 @@ public:
             supervisorWake.notify_all();
         };
 
+        setCameraState(MessageStatus::Error, MessageEvent::CameraUnavailable, "No camera: not opened yet");
+
         /*
          * Network first: the servers start before the camera is touched, and stay up.
          */
 
         controlServer = new ControlServer(control_port);
         messageServer = new MessageServer(message_port);
-        dataServer = new DataServer(data_port, frames, *camera, infos);
+        dataServer = new DataServer(data_port, frames, *camera, records);
 
         // Control server callbacks
         controlServer->setCaptureCallback([this](uint64_t image_id)
@@ -147,7 +206,7 @@ public:
             return captureCallback(image_id);
         });
 
-        controlServer->setExposureCallback([this](int exposure)
+        controlServer->setExposureCallback([this](int64_t exposure)
         {
             return exposureCallback(exposure);
         });
@@ -162,16 +221,31 @@ public:
             return statusCallback();
         });
 
-        controlServer->setResponseCallback([this](std::string msg)
+        controlServer->setResponseCallback([this](const Message& reply)
         {
-           messageServer->send(msg);
+            sendReply(reply);
         });
 
-        // A new message client is told straight away if there is no camera.
+        // Delivered frames, and protocol errors on any port, become messages.
+        dataServer->setDeliveredCallback([this](const PendingFrames<int>::Frame& frame)
+        {
+            frameEvent(MessageStatus::Info, MessageEvent::FrameDelivered, frame,
+                std::format("Frame {} (image ID {}) delivered", frame.frame_seq, frame.image_id));
+        });
+
+        for (TCPServer* server : std::initializer_list<TCPServer*>{controlServer, messageServer, dataServer})
+        {
+            server->setProblemCallback([this](const std::string& problem)
+            {
+                messageServer->send(Message{0, 0, 0, 0, MessageStatus::Error, MessageEvent::None, problem});
+            });
+        }
+
+        // A new message client is told the camera's state first.
         messageServer->setGreeting([this]
         {
             std::lock_guard lock(cameraTextMutex);
-            return cameraProblem;
+            return cameraState_;
         });
 
         // Start the servers' threads now that they are fully set up, then the camera.
@@ -253,18 +327,63 @@ private:
     }
 
     /*
-     * Log, and push to every message client.
+     * Messages. publish() logs one and pushes it to every message client; report() does that for a
+     * message that isn't about a frame.
      */
-    void report(const std::string& text)
+    void publish(const Message& message)
     {
-        std::cout << text << '\n';
-        messageServer->send(text);
+        std::cout << std::format("{}: {}\n", protocol::statusName(message.status), message.text);
+        messageServer->send(message);
     }
 
-    void setCameraProblem(std::string text)
+    void report(MessageStatus status, MessageEvent event, const std::string& text)
+    {
+        publish(Message{0, 0, 0, 0, status, event, text});
+    }
+
+    // An event about a frame. Held back if its capture's OK reply hasn't been sent yet.
+    void frameEvent(MessageStatus status, MessageEvent event, const PendingFrames<int>::Frame& frame,
+                    const std::string& text)
+    {
+        const Message message{0, 0, frame.image_id, frame.frame_seq, status, event, text};
+
+        std::lock_guard lock(eventOrderMutex);
+
+        if (awaitingReply.contains(frame.frame_seq))
+        {
+            heldEvents[frame.frame_seq].push_back(message);
+            return;
+        }
+
+        publish(message);
+    }
+
+    // A command's reply, from the control server. A capture's reply releases its frame's held events.
+    void sendReply(const Message& reply)
+    {
+        std::lock_guard lock(eventOrderMutex);
+
+        messageServer->send(reply);
+
+        if (reply.status != MessageStatus::Ok || !awaitingReply.erase(reply.frame_seq))
+            return;
+
+        const auto held = heldEvents.find(reply.frame_seq);
+
+        if (held == heldEvents.end())
+            return;
+
+        for (const Message& event : held->second)
+            publish(event);
+
+        heldEvents.erase(held);
+    }
+
+    // What a new message client is told about the camera.
+    void setCameraState(MessageStatus status, MessageEvent event, std::string text)
     {
         std::lock_guard lock(cameraTextMutex);
-        cameraProblem = std::move(text);
+        cameraState_ = Message{0, 0, 0, 0, status, event, std::move(text)};
     }
 
     /*
@@ -282,11 +401,11 @@ private:
             }
             catch (const std::exception& e)
             {
-                report(std::format("ERROR: Camera supervisor: {}", e.what()));
+                report(MessageStatus::Error, MessageEvent::None, std::format("Camera supervisor: {}", e.what()));
             }
             catch (...)
             {
-                report("ERROR: Camera supervisor: unknown error");
+                report(MessageStatus::Error, MessageEvent::None, "Camera supervisor: unknown error");
             }
 
             std::unique_lock lock(supervisorWakeMutex);
@@ -320,7 +439,7 @@ private:
                 cameraState = CameraState::Closed;
                 nextAttempt = std::chrono::steady_clock::now();
 
-                report("INFO: Camera released; trying to open it again");
+                report(MessageStatus::Info, MessageEvent::None, "Camera released; trying to open it again");
             }
             break;
         }
@@ -334,14 +453,14 @@ private:
 
         std::string error = camera->open();
 
-        // Fresh buffers: one handle each, and room for each one's frame info. Nothing is pending while
+        // Fresh buffers: one handle each, and a record for each one's frame. Nothing is pending while
         // the camera is closed, so the pending list takes the new handles.
         if (error.empty())
         {
             std::vector<int> handles(camera->bufferCount());
             std::iota(handles.begin(), handles.end(), 0);
 
-            infos.assign(camera->bufferCount(), FrameInfo{});
+            records.assign(camera->bufferCount(), FrameRecord{});
 
             if (!frames.reset(std::move(handles)))
                 error = "frames from the last camera are still pending";
@@ -357,25 +476,27 @@ private:
             camera->close();
 
             const std::string text = std::format(
-                "ERROR: No camera: {}; trying again every {} s", error, RETRY_INTERVAL.count());
+                "No camera: {}; trying again every {} s", error, RETRY_INTERVAL.count());
 
             if (error != lastOpenError)
-                report(text);
+                report(MessageStatus::Error, MessageEvent::CameraUnavailable, text);
             else
-                std::cout << text << '\n';
+                std::cout << "ERROR: " << text << '\n';
 
             lastOpenError = error;
-            setCameraProblem(text);
+            setCameraState(MessageStatus::Error, MessageEvent::CameraUnavailable, text);
 
             return;
         }
 
         cameraState = CameraState::Open;
         lastOpenError.clear();
-        setCameraProblem("");
 
-        report(std::format("INFO: Camera opened: {}; {} startup frame(s) discarded",
-            camera->description(), warmUpDiscarded));
+        setCameraState(MessageStatus::Info, MessageEvent::CameraAvailable,
+            std::format("Camera available: {}", camera->description()));
+
+        report(MessageStatus::Info, MessageEvent::CameraAvailable,
+            std::format("Camera opened: {}; {} startup frame(s) discarded", camera->description(), warmUpDiscarded));
     }
 
     // cameraMutex held.
@@ -383,20 +504,31 @@ private:
     {
         cameraState = CameraState::Lost;
 
-        report(std::format(
-            "ERROR: Camera lost: {}; delivering the frames already captured before releasing it", reason));
+        const std::string text = std::format(
+            "Camera lost: {}; delivering the frames already captured before releasing it", reason);
 
-        setCameraProblem(std::format("ERROR: No camera: {}", reason));
+        report(MessageStatus::Error, MessageEvent::CameraUnavailable, text);
+        setCameraState(MessageStatus::Error, MessageEvent::CameraUnavailable, text);
 
-        // After a disconnect, stop() returns nothing, so frames still in the camera are written off here.
-        // Waiting for them would keep the camera's buffers, and the camera, forever.
+        // After a disconnect, stop() returns nothing, so frames still in the camera are failed here and
+        // sent to the data client as such. Waiting for them would keep the camera's buffers, and the
+        // camera, forever.
         camera->stop();
 
-        for (const PendingFrames<int>::Frame& frame : frames.discardCapturing())
+        for (const PendingFrames<int>::Frame& frame : frames.pending())
         {
-            report(std::format(
-                "ERROR: Frame for image ID {} was lost with the camera, it will not be sent", frame.image_id));
+            if (frame.state != PendingFrames<int>::State::Capturing)
+                continue;
+
+            records[frame.handle] = FrameRecord{FrameStatus::Cancelled, FrameInfo{}};
+            frames.markReady(frame.handle);
+
+            frameEvent(MessageStatus::Error, MessageEvent::FrameFailed, frame,
+                std::format("Frame {} (image ID {}) was lost with the camera; it will be sent with status CANCELLED",
+                    frame.frame_seq, frame.image_id));
         }
+
+        dataServer->frameReady();
     }
 
     FrameSettings settings(uint64_t image_id) const
@@ -500,30 +632,45 @@ private:
                 return;
             }
 
-            if (completion.result == FrameResult::Ok)
+            if (completion.buffer < 0 || static_cast<size_t>(completion.buffer) >= records.size())
             {
-                // The info is written before the frame is marked Ready, so the data worker sees it.
-                if (completion.buffer >= 0 && static_cast<size_t>(completion.buffer) < infos.size())
-                    infos[completion.buffer] = completion.info;
-
-                if (frames.markReady(completion.buffer))
-                    dataServer->frameReady();
-                else
-                    report(std::format("ERROR: The camera returned buffer {}, which no capture was waiting for",
-                        completion.buffer));
-
+                report(MessageStatus::Error, MessageEvent::None,
+                    std::format("The camera returned buffer {}, which doesn't exist", completion.buffer));
                 return;
             }
 
-            // Cancelled or failed: no image to send. Its buffer goes straight back to the pool.
-            const std::optional<PendingFrames<int>::Frame> frame = frames.discard(completion.buffer);
+            // The record is written before the frame is marked Ready, so the data worker sees it. A
+            // failed frame has no image; its header alone is sent, with the failure.
+            const bool ok = completion.result == FrameResult::Ok;
 
-            if (frame)
+            FrameRecord record{ok ? FrameStatus::Ok : failureStatus(completion.result), completion.info};
+
+            if (!ok)
+                record.info.bytesused = 0;
+
+            records[completion.buffer] = record;
+
+            const std::optional<PendingFrames<int>::Frame> frame = frames.markReady(completion.buffer);
+
+            if (!frame)
             {
-                report(std::format(
-                    "ERROR: Frame for image ID {} failed in the camera ({}), it will not be sent",
-                    frame->image_id,
-                    failureReason(completion.result)));
+                report(MessageStatus::Error, MessageEvent::None,
+                    std::format("The camera returned buffer {}, which no capture was waiting for", completion.buffer));
+                return;
+            }
+
+            dataServer->frameReady();
+
+            if (ok)
+            {
+                frameEvent(MessageStatus::Info, MessageEvent::FrameCaptured, *frame,
+                    std::format("Frame {} (image ID {}) captured", frame->frame_seq, frame->image_id));
+            }
+            else
+            {
+                frameEvent(MessageStatus::Error, MessageEvent::FrameFailed, *frame,
+                    std::format("Frame {} (image ID {}) failed in the camera ({}); it will be sent with no image",
+                        frame->frame_seq, frame->image_id, failureReason(completion.result)));
             }
         }
         catch (const std::exception& e)
@@ -534,6 +681,11 @@ private:
         {
             std::cerr << "Error handling a completed frame: unknown exception\n";
         }
+    }
+
+    static FrameStatus failureStatus(FrameResult result)
+    {
+        return result == FrameResult::Cancelled ? FrameStatus::Cancelled : FrameStatus::CameraError;
     }
 
     static const char* failureReason(FrameResult result)
@@ -561,68 +713,82 @@ private:
         std::cout << std::format("Forced exit: {} frame(s) not delivered, image IDs:{}\n", pending.size(), ids);
     }
 
-    std::string exposureCallback(int exposure)
+    // Values have already been checked by the control server.
+    std::string exposureCallback(int64_t exposure)
     {
         exposureTime = exposure;
-        return std::format("Set exposure time to {} microseconds", exposure);
+        return std::format("Exposure set to {} us", exposure);
     }
 
     std::string analogueGainCallback(float gain)
     {
         analogueGain = gain;
-        return std::format("Set analogue gain to {}", gain);
+        return std::format("Gain set to {}", gain);
     }
 
+    // The STATUS text: one "key: value" per line, in the order protocol.md §4.5 gives.
     std::string statusCallback()
     {
-        std::string cameraText;
+        bool available = false;
 
         {
             std::lock_guard lock(cameraMutex);
-
-            switch (cameraState)
-            {
-            case CameraState::Open:   cameraText = "open"; break;
-            case CameraState::Lost:   cameraText = "lost, delivering the frames already captured"; break;
-            case CameraState::Closed: cameraText = std::format("none ({})", lastOpenError); break;
-            }
+            available = cameraState == CameraState::Open;
         }
 
         const PendingFrames<int>::Counts counts = frames.counts();
 
+        // The gain always has a decimal point, e.g. "2.0".
+        std::string gain = std::format("{}", analogueGain.load());
+
+        if (gain.find_first_of(".eEn") == std::string::npos)
+            gain += ".0";
+
         return std::format(
-            "Camera: {}\n"
-            "Buffers: {} capturing, {} ready, {} in flight, {} free (of {})\n"
-            "Data client: {}\nExposure: {}us\nGain: {}",
-            cameraText,
+            "camera: {}\n"
+            "exposure_us: {}\n"
+            "gain: {}\n"
+            "buffers_total: {}\n"
+            "buffers_free: {}\n"
+            "capturing: {}\n"
+            "ready: {}\n"
+            "in_flight: {}\n"
+            "data_client: {}",
+            available ? "available" : "unavailable",
+            exposureTime.load(),
+            gain,
+            frames.capacity(),
+            counts.free,
             counts.capturing,
             counts.ready,
             counts.inFlight,
-            counts.free,
-            frames.capacity(),
-            dataServer->connected() ? "connected" : "not connected",
-            exposureTime.load(),
-            analogueGain.load());
+            dataServer->connected() ? "connected" : "disconnected");
     }
 
-    std::string captureCallback(uint64_t image_id)
+    ControlServer::CaptureResult captureCallback(uint64_t image_id)
     {
         if (draining)
-            return "ERROR: Capture refused: draining for shutdown";
+            return {false, "Capture refused: draining for shutdown"};
 
         std::lock_guard lock(cameraMutex);
 
         if (cameraState == CameraState::Closed)
-            return std::format("ERROR: Capture refused: no camera ({})", lastOpenError);
+            return {false, std::format("Capture refused: no camera ({})", lastOpenError)};
 
         if (cameraState == CameraState::Lost)
-            return "ERROR: Capture refused: the camera was lost";
+            return {false, "Capture refused: the camera was lost"};
 
         // Taking a free buffer and adding the frame to the pending list is one step.
         const std::optional<PendingFrames<int>::Frame> frame = frames.acquire(image_id);
 
         if (!frame)
-            return std::format("ERROR: Capture refused: all {} camera buffers in use", frames.capacity());
+            return {false, std::format("Capture refused: all {} camera buffers in use", frames.capacity())};
+
+        // Events about this frame wait for its reply.
+        {
+            std::lock_guard order(eventOrderMutex);
+            awaitingReply.insert(frame->frame_seq);
+        }
 
         // If the camera doesn't take it, the buffer goes straight back to the pool.
         const std::string error = camera->queue(frame->handle, settings(image_id));
@@ -630,18 +796,22 @@ private:
         if (!error.empty())
         {
             frames.abandon(frame->handle);
-            return std::format("ERROR: Capture refused: the camera refused the request ({})", error);
+
+            std::lock_guard order(eventOrderMutex);
+            awaitingReply.erase(frame->frame_seq);
+
+            return {false, std::format("Capture refused: the camera refused the request ({})", error)};
         }
 
         if (!dataServer->connected())
-            return "Capture requested (no data client connected; frame will be held)";
+            return {true, "Capture requested (no data client connected; the frame will be held)", frame->frame_seq};
 
-        return "Capture Requested\n";
+        return {true, "Capture requested", frame->frame_seq};
     }
 
     // The camera, and what Main keeps about each of its buffers (sized when it opens).
     std::unique_ptr<CameraBackend> camera;
-    std::vector<FrameInfo> infos;
+    std::vector<FrameRecord> records;
     PendingFrames<int> frames;
 
     ControlServer* controlServer = nullptr;
@@ -660,9 +830,15 @@ private:
     std::string lastOpenError = "not opened yet";
     std::chrono::steady_clock::time_point nextAttempt{};
 
-    // What a new message client is told: empty while the camera is open.
+    // What a new message client is told first: the camera's state.
     std::mutex cameraTextMutex;
-    std::string cameraProblem;
+    Message cameraState_;
+
+    // Frame events held back until their capture's reply has been sent (frame_seq -> events, in order).
+    // Taken after cameraMutex, never before it.
+    std::mutex eventOrderMutex;
+    std::unordered_set<uint64_t> awaitingReply;
+    std::unordered_map<uint64_t, std::vector<Message>> heldEvents;
 
     // The supervisor thread.
     std::thread supervisor;

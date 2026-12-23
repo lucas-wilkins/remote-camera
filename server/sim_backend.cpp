@@ -125,6 +125,17 @@ const std::vector<std::span<const std::byte>>& SimBackend::planes(int buffer) co
 }
 
 
+StreamFormat SimBackend::format() const
+{
+    // DRM fourcc "RGGB": 8-bit Bayer, linear (modifier 0).
+    constexpr uint32_t RGGB = 'R' | ('G' << 8) | ('G' << 16) | (uint32_t{'B'} << 24);
+
+    const uint32_t rows = static_cast<uint32_t>((options_.frameBytes + SIM_STRIDE - 1) / SIM_STRIDE);
+
+    return StreamFormat{SIM_STRIDE, rows, SIM_STRIDE, RGGB, 0};
+}
+
+
 std::string SimBackend::description() const
 {
     return std::format("simulated camera, {} bytes per frame, {} buffers", options_.frameBytes, options_.buffers);
@@ -172,6 +183,7 @@ void SimBackend::run()
 
         completion.info.bytesused = static_cast<uint32_t>(options_.frameBytes);
         completion.info.exposure = next.settings.exposureUs;
+        completion.info.gain = next.settings.gain;
         completion.info.frameDuration = next.settings.exposureUs;
         completion.info.timestamp = static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(

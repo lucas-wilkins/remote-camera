@@ -39,6 +39,7 @@ public:
         uint64_t image_id;    // the client's value, never checked
         uint64_t frame_seq;   // the server's own number for the frame
         State state;
+        uint16_t attempt = 0; // how many times it has been sent before: one more each time a send is cut off
     };
 
     struct Counts
@@ -63,16 +64,13 @@ public:
     // Only a Capturing frame can be abandoned. Returns whether it was found.
     bool abandon(Handle handle);
 
-    // The camera has finished with a Capturing frame. Returns whether it was found.
-    bool markReady(Handle handle);
+    // The camera has finished with a Capturing frame, which is now Ready. Returns it, if it was found.
+    std::optional<Frame> markReady(Handle handle);
 
     // The camera finished a Capturing frame without an image (cancelled or failed): remove it and
     // free its handle. Returns the frame, if it was found.
     std::optional<Frame> discard(Handle handle);
 
-    // Discard every Capturing frame, e.g. after a camera was lost with frames still in it. Their handles
-    // go back to the pool. Returns them, oldest first.
-    std::vector<Frame> discardCapturing();
 
     // If nothing is in flight and the front is Ready, mark it InFlight and return it.
     std::optional<Frame> startSend();
@@ -80,7 +78,8 @@ public:
     // The in-flight frame was delivered: remove it and free its handle. Returns it, if there was one.
     std::optional<Frame> release();
 
-    // The connection ended: the in-flight frame, if any, goes back to Ready to be sent again.
+    // The connection ended: the in-flight frame, if any, goes back to Ready to be sent again, with its
+    // attempt one higher.
     void resetInFlight();
 
     // Replace every handle, e.g. after the camera was reopened with new buffers. Only while nothing is
@@ -145,18 +144,18 @@ bool PendingFrames<Handle>::abandon(Handle handle)
 
 
 template <class Handle>
-bool PendingFrames<Handle>::markReady(Handle handle)
+std::optional<typename PendingFrames<Handle>::Frame> PendingFrames<Handle>::markReady(Handle handle)
 {
     std::lock_guard lock(mutex_);
 
     const auto it = find(handle, State::Capturing);
 
     if (it == pending_.end())
-        return false;
+        return std::nullopt;
 
     it->state = State::Ready;
 
-    return true;
+    return *it;
 }
 
 
@@ -179,31 +178,6 @@ std::optional<typename PendingFrames<Handle>::Frame> PendingFrames<Handle>::disc
         emptied_.notify_all();
 
     return frame;
-}
-
-
-template <class Handle>
-std::vector<typename PendingFrames<Handle>::Frame> PendingFrames<Handle>::discardCapturing()
-{
-    std::lock_guard lock(mutex_);
-
-    std::vector<Frame> discarded;
-
-    for (const Frame& frame : pending_)
-    {
-        if (frame.state == State::Capturing)
-            discarded.push_back(frame);
-    }
-
-    std::erase_if(pending_, [](const Frame& frame) { return frame.state == State::Capturing; });
-
-    for (const Frame& frame : discarded)
-        free_.push_back(frame.handle);
-
-    if (pending_.empty())
-        emptied_.notify_all();
-
-    return discarded;
 }
 
 
@@ -246,8 +220,14 @@ void PendingFrames<Handle>::resetInFlight()
 {
     std::lock_guard lock(mutex_);
 
-    if (!pending_.empty() && pending_.front().state == State::InFlight)
-        pending_.front().state = State::Ready;
+    if (pending_.empty() || pending_.front().state != State::InFlight)
+        return;
+
+    Frame& frame = pending_.front();
+    frame.state = State::Ready;
+
+    if (frame.attempt < UINT16_MAX)
+        frame.attempt++;
 }
 
 

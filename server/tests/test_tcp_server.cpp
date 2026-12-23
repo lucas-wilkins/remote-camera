@@ -9,6 +9,7 @@
 
 #include "check.h"
 #include "loopback.h"
+#include "protocol.h"
 #include "servers.h"
 #include "string_frame_server.h"
 
@@ -22,11 +23,12 @@ TEST(tcp_server_port_reused_straight_after_stop)
         MessageServer first(port);
         first.start();
 
-        first_client.connect(port);
+        first_client.connect_as(port, protocol::Role::Message);
+        first_client.read_message();
         CHECK(eventually([&] { return first.clientCount() == 1; }));
 
-        first.send("first");
-        CHECK_EQ(first_client.read_exactly(5), std::string("first"));
+        first.send(protocol::Message{.text = "first"});
+        CHECK_EQ(first_client.read_message().text, std::string("first"));
     }
 
     // The first server closed its connection when it stopped, which leaves that connection in
@@ -36,11 +38,12 @@ TEST(tcp_server_port_reused_straight_after_stop)
     second.start();
 
     Client second_client;
-    second_client.connect(port);
+    second_client.connect_as(port, protocol::Role::Message);
+    second_client.read_message();
     CHECK(eventually([&] { return second.clientCount() == 1; }));
 
-    second.send("second");
-    CHECK_EQ(second_client.read_exactly(6), std::string("second"));
+    second.send(protocol::Message{.text = "second"});
+    CHECK_EQ(second_client.read_message().text, std::string("second"));
 }
 
 

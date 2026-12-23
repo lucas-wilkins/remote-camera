@@ -35,7 +35,19 @@ struct FrameInfo
     uint64_t timestamp = 0;      // wall clock, ns, 0 if unknown
     int64_t frameDuration = 0;   // us, 0 if unknown
     int64_t exposure = 0;        // us, 0 if unknown
+    float gain = 0.0f;           // analogue gain actually used, 0 if unknown
     uint32_t bytesused = 0;
+};
+
+
+// The layout of every frame, from the stream configuration.
+struct StreamFormat
+{
+    uint32_t width = 0;          // pixels
+    uint32_t height = 0;         // rows
+    uint32_t stride = 0;         // bytes per row, including padding
+    uint32_t pixelFormat = 0;    // DRM fourcc
+    uint64_t modifier = 0;       // DRM format modifier
 };
 
 
@@ -81,6 +93,9 @@ public:
     // While open: the number of buffers, and each buffer's planes as mapped memory.
     virtual size_t bufferCount() const = 0;
     virtual const std::vector<std::span<const std::byte>>& planes(int buffer) const = 0;
+
+    // While open: the frames' layout.
+    virtual StreamFormat format() const = 0;
 
     // While open: size, format and so on, for the log.
     virtual std::string description() const = 0;

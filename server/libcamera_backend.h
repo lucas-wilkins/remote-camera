@@ -33,6 +33,7 @@ public:
     size_t bufferCount() const override;
     const std::vector<std::span<const std::byte>>& planes(int buffer) const override;
 
+    StreamFormat format() const override;
     std::string description() const override;
 
 private:
@@ -69,6 +70,7 @@ private:
     std::vector<Mapping> mappings_;
     std::vector<std::vector<std::span<const std::byte>>> planes_;
 
+    StreamFormat format_;
     std::string description_;
 };
 

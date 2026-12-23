@@ -30,20 +30,26 @@ Stage 7 checks (the camera stays attached; nothing needs unplugging):
   3. That program is stopped: the server opens the camera by itself, and a capture arrives. Then it shuts
      down cleanly.
 
+Stage 8 checks (protocol v1):
+  1. A frame's buffer stays in use until the frame is acknowledged, and is freed by the acknowledgement,
+     which is reported as FRAME_DELIVERED.
+  2. A frame received in full but not acknowledged is sent again, whole, after the data client reconnects,
+     with the same frame_seq and its attempt count one higher.
+  3. Each frame's header describes the image: its size, stride and pixel format (printed, to confirm the
+     camera's format), and the exposure and gain it was taken with.
+
 On the PC, run against server_sim, passing its options with --server-args, e.g.
   --server server/build-wsl/server_sim --server-args="--sim-frame-bytes 18580480"
   --stage 7 --server server/build-wsl/server_sim --server-args="--sim-fail-opens 10"
 (check 7.1 needs the real camera and is skipped; the first 10 opens failing stands in for the held camera. On the
 PC stage 7 runs on its own, as its server_sim options differ from the other stages'.)
 
-Speaks today's protocol: commands are a type byte plus raw value bytes, replies arrive as plain text
-on the message port, and each frame is a 32-byte header ("<IQIqq") followed by bytesused bytes.
+Speaks protocol v1 (docs/protocol.md) through wire.py, on raw sockets with the standard library only.
 """
 
 from __future__ import annotations
 
 import argparse
-import re
 import shutil
 import signal
 import socket
@@ -51,17 +57,17 @@ import struct
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+
+from wire import (ACK, Command, Event, FrameStatus, ImageHeader, Message, MessageListener, Session, Status,
+                  WireError, read_image_header, recv_exact)
 
 HOST = "127.0.0.1"
 CONTROL_PORT = 10001
 MESSAGE_PORT = 10002
 DATA_PORT = 10003
-
-STATUS = b"\x00"
-CAPTURE = b"\x01"
-FRAME_HEADER = struct.Struct("<IQIqq")   # image_id, timestamp, bytesused, frame duration, exposure
 
 STARTUP_TIMEOUT = 30.0      # camera setup, plus a bind retry or two
 SHUTDOWN_TIMEOUT = 15.0
@@ -72,21 +78,15 @@ SETTLE = 0.5                # time for the server to register a new connection
 # Extra command-line arguments for the server, from --server-args.
 SERVER_ARGS: list[str] = []
 
+# Errors that mean a check failed, rather than a fault in this script.
+CHECK_ERRORS = (OSError, WireError, struct.error, ValueError)
+
 
 @dataclass
 class Result:
     name: str
     passed: bool
     detail: str
-
-
-@dataclass
-class FrameHeader:
-    image_id: int
-    timestamp: int
-    bytesused: int
-    frame_duration: int
-    exposure: int
 
 
 class Server:
@@ -128,22 +128,6 @@ class Server:
         return self.log_path.read_text(errors="replace")
 
 
-def connect(port: int, timeout: float) -> socket.socket:
-    """Connect to a server port, retrying until it is listening or the timeout runs out."""
-
-    deadline = time.monotonic() + timeout
-
-    while True:
-        try:
-            return socket.create_connection((HOST, port), timeout=REPLY_TIMEOUT)
-
-        except OSError:
-            if time.monotonic() > deadline:
-                raise
-
-            time.sleep(0.2)
-
-
 def port_in_use(port: int) -> bool:
     try:
         socket.create_connection((HOST, port), timeout=1).close()
@@ -160,117 +144,74 @@ def close_abruptly(sock: socket.socket) -> None:
     sock.close()
 
 
-def recv_exact(sock: socket.socket, count: int) -> bytes:
-    data = bytearray(count)
-    view = memoryview(data)
-    position = 0
-
-    while position < count:
-        received = sock.recv_into(view[position:])
-
-        if received == 0:
-            raise ConnectionError("connection closed by the server")
-
-        position += received
-
-    return bytes(data)
+def new_session(timeout: float = REPLY_TIMEOUT, connect_data: bool = True) -> Session:
+    return Session(HOST, CONTROL_PORT, MESSAGE_PORT, DATA_PORT, connect_data=connect_data, connect_timeout=timeout)
 
 
-def drain(sock: socket.socket) -> None:
-    """Discard anything already waiting on a socket."""
+def data_socket(session: Session) -> socket.socket:
+    if session.data is None:
+        raise WireError("no data client")
 
-    sock.settimeout(0.2)
+    session.data.settimeout(FRAME_TIMEOUT)
 
-    try:
-        while sock.recv(65536):
-            pass
-
-    except (socket.timeout, BlockingIOError):
-        pass
-
-    finally:
-        sock.settimeout(REPLY_TIMEOUT)
+    return session.data
 
 
-def reply_arrives(sock: socket.socket, timeout: float) -> bool:
-    sock.settimeout(timeout)
+def receive_image(session: Session, image_id: int) -> ImageHeader:
+    """Receive and acknowledge frames until the one with this image_id arrives, and return its header."""
 
-    try:
-        return bool(sock.recv(4096))
+    while True:
+        header, _ = session.receive_frame()
 
-    except socket.timeout:
-        return False
-
-    finally:
-        sock.settimeout(REPLY_TIMEOUT)
+        if header.image_id == image_id:
+            return header
 
 
-class Session:
-    """One client on each of the three ports."""
+def receive_in_order(session: Session, count: int) -> list[ImageHeader]:
+    """Receive and acknowledge this many frames, and return their headers in the order they arrived."""
 
-    def __init__(self, server: Server, timeout: float) -> None:
-        self.control: socket.socket = connect(CONTROL_PORT, timeout)
-        self.message: socket.socket = connect(MESSAGE_PORT, timeout)
-        self.data: socket.socket = connect(DATA_PORT, timeout)
+    data_socket(session)
 
-        time.sleep(SETTLE)
+    return [session.receive_frame()[0] for _ in range(count)]
 
-        if not server.alive():
-            raise RuntimeError("the server exited during startup")
 
-    def status(self) -> str:
-        """Send STATUS and return the reply from the message port. Retried a few times: a reply sent
-        before the server has registered a new message client isn't kept for it."""
+def receive_part_of_frame(session: Session) -> ImageHeader:
+    """Read a frame's header and part of its body, and nothing more."""
 
-        for _ in range(5):
-            drain(self.message)
-            self.control.sendall(STATUS)
+    sock = data_socket(session)
 
-            self.message.settimeout(1.0)
+    header = read_image_header(sock)
+    recv_exact(sock, min(1024 * 1024, header.bytesused // 2))
 
-            try:
-                reply = self.message.recv(4096)
+    return header
 
-                if reply:
-                    return reply.decode(errors="replace")
 
-            except socket.timeout:
-                pass
+@dataclass
+class BufferCounts:
+    capturing: int
+    ready: int
+    in_flight: int
+    free: int
+    total: int
 
-            finally:
-                self.message.settimeout(REPLY_TIMEOUT)
 
-        return ""
+def buffer_counts(session: Session) -> BufferCounts:
+    status = session.status()
 
-    def capture(self, cookie: int) -> None:
-        self.control.sendall(CAPTURE + struct.pack("<Q", cookie))
-
-    def receive_frame(self, cookie: int) -> FrameHeader:
-        """Receive frames until the one with this cookie arrives, and return its header."""
-
-        self.data.settimeout(FRAME_TIMEOUT)
-
-        try:
-            while True:
-                header = FrameHeader(*FRAME_HEADER.unpack(recv_exact(self.data, FRAME_HEADER.size)))
-                recv_exact(self.data, header.bytesused)
-
-                if header.image_id == cookie:
-                    return header
-
-        finally:
-            self.data.settimeout(REPLY_TIMEOUT)
-
-    def close(self) -> None:
-        for sock in (self.control, self.message, self.data):
-            sock.close()
+    return BufferCounts(int(status["capturing"]), int(status["ready"]), int(status["in_flight"]),
+                        int(status["buffers_free"]), int(status["buffers_total"]))
 
 
 def stop_check(name: str, server: Server, session: Session, sig: signal.Signals, expected_text: str) -> Result:
     """Stop the server with sig and check it exits cleanly."""
 
     code = server.stop(sig)
-    session.close()
+
+    try:
+        session.close()
+
+    except OSError:
+        pass
 
     if code is None:
         return Result(name, False, f"did not exit within {SHUTDOWN_TIMEOUT:.0f} s, so it was killed")
@@ -285,27 +226,81 @@ def stop_check(name: str, server: Server, session: Session, sig: signal.Signals,
 
 
 def start_check(name: str, binary: Path, log_path: Path) -> tuple[Result, Server, Session | None]:
-    """Start the server and check all three ports accept clients and a STATUS gets a reply."""
+    """Start the server and check all three ports accept clients (handshakes included) and STATUS gets a reply."""
 
     server = Server(binary, log_path)
     started = time.monotonic()
 
     try:
-        session = Session(server, STARTUP_TIMEOUT)
-        reply = session.status()
+        session = new_session(STARTUP_TIMEOUT)
+        session.status()
 
-    except (OSError, RuntimeError) as error:
-        return Result(name, False, f"not serving: {error}"), server, None
+    except CHECK_ERRORS as error:
+        return Result(name, False, f"not serving: {type(error).__name__}: {error}"), server, None
+
+    if not server.alive():
+        return Result(name, False, "the server exited during startup"), server, None
 
     seconds = time.monotonic() - started
-
-    if not reply:
-        return Result(name, False, "no reply to STATUS"), server, session
 
     retried = "retrying" in server.log_text()
     detail = f"serving after {seconds:.1f} s" + (", after a bind retry" if retried else "")
 
     return Result(name, True, detail), server, session
+
+
+def run_checks(prefix: str, session: Session, checks: list[Callable[[Session], Result]],
+               after_each: Callable[[Session], None] | None = None) -> list[Result]:
+    """Run checks in turn. A check that raises fails, and the rest still run."""
+
+    results: list[Result] = []
+
+    for check in checks:
+        try:
+            results.append(check(session))
+
+        except CHECK_ERRORS as error:
+            results.append(Result(f"{prefix} {check.__name__}", False, f"{type(error).__name__}: {error}"))
+
+        if after_each is None:
+            continue
+
+        # A failed check mustn't leave frames held or the data socket closed for the next one.
+        try:
+            after_each(session)
+
+        except CHECK_ERRORS as error:
+            results.append(Result(f"{prefix} recovery after {check.__name__}", False, f"{type(error).__name__}: {error}"))
+
+    return results
+
+
+def run_one_server(prefix: str, binary: Path, log_path: Path, checks: list[Callable[[Session], Result]],
+                   after_each: Callable[[Session], None] | None = None) -> list[Result]:
+    """Start a server, run the checks on one session, and stop it with SIGTERM."""
+
+    results: list[Result] = []
+    server: Server | None = None
+
+    try:
+        started, server, session = start_check(f"{prefix} start", binary, log_path)
+        results.append(started)
+
+        if session is None:
+            return results
+
+        results += run_checks(prefix, session, checks, after_each)
+        results.append(stop_check(f"{prefix} SIGTERM shutdown", server, session, signal.SIGTERM, "SIGTERM"))
+
+        return results
+
+    except CHECK_ERRORS as error:
+        results.append(Result(f"{prefix} unexpected network error", False, str(error)))
+        return results
+
+    finally:
+        if server is not None:
+            server.kill()
 
 
 # Stage 4
@@ -316,12 +311,12 @@ def message_client_killed_check(server: Server, session: Session) -> Result:
 
     name = "4.1 message client killed mid-session; server keeps running"
 
-    close_abruptly(session.message)
+    close_abruptly(session.messages.sock)
 
     # Each STATUS reply is written to the dead connection. Before stage 4 this raised SIGPIPE.
     try:
         for _ in range(5):
-            session.control.sendall(STATUS)
+            session.send_command(Command.STATUS)
             time.sleep(0.2)
 
     except OSError:
@@ -332,15 +327,11 @@ def message_client_killed_check(server: Server, session: Session) -> Result:
     if not server.alive():
         return Result(name, False, f"server exited with code {server.process.returncode}")
 
-    # Keep a client on the message port for the rest of the run. It is served from stage 5 on.
-    session.message = connect(MESSAGE_PORT, REPLY_TIMEOUT)
-    time.sleep(SETTLE)
+    # A reconnected message client is served.
+    session.messages = MessageListener(HOST, MESSAGE_PORT, session.client_id)
+    session.status()
 
-    served = bool(session.status())
-    reconnect = "a reconnected message client is served" if served else \
-        "a reconnected message client is not served (expected before stage 5)"
-
-    return Result(name, True, f"still running; {reconnect}")
+    return Result(name, True, "still running; a reconnected message client is served")
 
 
 def run_stage4(binary: Path, log_dir: Path) -> list[Result]:
@@ -355,7 +346,12 @@ def run_stage4(binary: Path, log_dir: Path) -> list[Result]:
         if session is None:
             return results
 
-        results.append(message_client_killed_check(server, session))
+        try:
+            results.append(message_client_killed_check(server, session))
+
+        except CHECK_ERRORS as error:
+            results.append(Result("4.1 message client killed mid-session", False, f"{type(error).__name__}: {error}"))
+
         results.append(stop_check("4.3a SIGTERM gives a clean shutdown", server, session, signal.SIGTERM,
                                   "SIGTERM"))
 
@@ -380,7 +376,7 @@ def run_stage4(binary: Path, log_dir: Path) -> list[Result]:
 
         return results
 
-    except OSError as error:
+    except CHECK_ERRORS as error:
         # A connection failing outside a check, most likely because the server has gone.
         results.append(Result("4 unexpected network error", False, str(error)))
         return results
@@ -398,55 +394,48 @@ def reconnect_each_port_check(session: Session) -> Result:
 
     name = "5.1 each port takes a new client after a disconnect"
 
-    session.control.close()
-    session.control = connect(CONTROL_PORT, REPLY_TIMEOUT)
-    time.sleep(SETTLE)
+    session.reconnect_control()
+    session.status()
 
-    if not session.status():
-        return Result(name, False, "control port: no reply after reconnecting")
+    session.reconnect_messages()
+    session.status()
 
-    session.message.close()
-    session.message = connect(MESSAGE_PORT, REPLY_TIMEOUT)
-    time.sleep(SETTLE)
+    session.close_data()
+    session.open_data()
 
-    if not session.status():
-        return Result(name, False, "message port: no reply on the reconnected socket")
+    reply = session.capture(201)
 
-    session.data.close()
-    session.data = connect(DATA_PORT, REPLY_TIMEOUT)
-    time.sleep(SETTLE)
+    if reply.status != Status.OK:
+        return Result(name, False, f"capture refused after reconnecting: {reply.text!r}")
 
-    session.capture(201)
-    header = session.receive_frame(201)
+    header = receive_image(session, 201)
 
     return Result(name, True, f"control, message and data all served; frame of {header.bytesused} bytes received")
 
 
 def second_listener_check(session: Session) -> Result:
-    """Connect a second message client and check both receive a reply."""
+    """Connect a second message client and check both receive the same reply."""
 
     name = "5.2 a second message listener receives messages too"
 
-    second = connect(MESSAGE_PORT, REPLY_TIMEOUT)
-    time.sleep(SETTLE)
+    second = MessageListener(HOST, MESSAGE_PORT, 0x5ECD)
 
     try:
-        drain(session.message)
-        drain(second)
+        request_id = session.send_command(Command.STATUS)
 
-        session.control.sendall(STATUS)
+        def is_reply(message: Message) -> bool:
+            return message.client_id == session.client_id and message.request_id == request_id
 
-        first_got = reply_arrives(session.message, REPLY_TIMEOUT)
-        second_got = reply_arrives(second, REPLY_TIMEOUT)
+        first = session.messages.wait_for("the reply", is_reply, REPLY_TIMEOUT)
+        copy = second.wait_for("the reply", is_reply, REPLY_TIMEOUT)
 
     finally:
         second.close()
 
-    if first_got and second_got:
-        return Result(name, True, "both listeners received the reply")
+    if first != copy:
+        return Result(name, False, "the two listeners received different replies")
 
-    return Result(name, False, f"first listener: {'yes' if first_got else 'no'}, "
-                               f"second listener: {'yes' if second_got else 'no'}")
+    return Result(name, True, "both listeners received the reply")
 
 
 def killed_mid_frame_check(session: Session) -> Result:
@@ -455,91 +444,26 @@ def killed_mid_frame_check(session: Session) -> Result:
     name = "5.3 data client killed mid-frame; capture works after reconnecting"
 
     session.capture(301)
+    receive_part_of_frame(session)
 
-    session.data.settimeout(FRAME_TIMEOUT)
-    header = FrameHeader(*FRAME_HEADER.unpack(recv_exact(session.data, FRAME_HEADER.size)))
-    recv_exact(session.data, min(1024 * 1024, header.bytesused // 2))
-
+    assert session.data is not None
     close_abruptly(session.data)
+    session.data = None
 
-    session.data = connect(DATA_PORT, REPLY_TIMEOUT)
-    time.sleep(SETTLE)
-
+    session.open_data()
     session.capture(302)
-    received = session.receive_frame(302)
+
+    received = receive_image(session, 302)
 
     return Result(name, True, f"frame {received.image_id} received in full ({received.bytesused} bytes)")
 
 
+def run_stage5(binary: Path, log_dir: Path) -> list[Result]:
+    return run_one_server("5", binary, log_dir / "pi_check_stage5.log",
+                          [reconnect_each_port_check, second_listener_check, killed_mid_frame_check])
+
+
 # Stage 6
-
-
-BUFFERS = re.compile(r"Buffers: (\d+) capturing, (\d+) ready, (\d+) in flight, (\d+) free \(of (\d+)\)")
-
-
-@dataclass
-class BufferCounts:
-    capturing: int
-    ready: int
-    in_flight: int
-    free: int
-    total: int
-
-
-def buffer_counts(session: Session) -> BufferCounts:
-    """Ask for STATUS and read the buffer counts from it."""
-
-    for _ in range(5):
-        match = BUFFERS.search(session.status())
-
-        if match:
-            return BufferCounts(*(int(group) for group in match.groups()))
-
-    raise ConnectionError("no STATUS reply with buffer counts")
-
-
-def capture_reply(session: Session, cookie: int) -> str:
-    """Capture, and return the server's reply to it."""
-
-    drain(session.message)
-    session.capture(cookie)
-
-    text = ""
-    deadline = time.monotonic() + REPLY_TIMEOUT
-
-    while "capture" not in text.lower() and time.monotonic() < deadline:
-        session.message.settimeout(max(0.1, deadline - time.monotonic()))
-
-        try:
-            text += session.message.recv(4096).decode(errors="replace")
-
-        except socket.timeout:
-            break
-
-        finally:
-            session.message.settimeout(REPLY_TIMEOUT)
-
-    return text
-
-
-def receive_in_order(session: Session, cookies: list[int]) -> list[int]:
-    """Receive one whole frame per cookie, and return the image IDs in the order they arrived."""
-
-    session.data.settimeout(FRAME_TIMEOUT)
-
-    try:
-        received: list[int] = []
-
-        for _ in cookies:
-            header = FrameHeader(*FRAME_HEADER.unpack(recv_exact(session.data, FRAME_HEADER.size)))
-            recv_exact(session.data, header.bytesused)
-
-            received.append(header.image_id)
-
-        return received
-
-    finally:
-        session.data.settimeout(REPLY_TIMEOUT)
 
 
 def held_until_connected_check(session: Session) -> Result:
@@ -549,22 +473,22 @@ def held_until_connected_check(session: Session) -> Result:
 
     # No more than the server has buffers for: the next one would be refused, which is check 6.3.
     total = buffer_counts(session).total
-    cookies = [601, 602, 603][:total]
+    image_ids = [601, 602, 603][:total]
 
-    session.data.close()
+    session.close_data()
     time.sleep(SETTLE)
 
-    for cookie in cookies:
-        reply = capture_reply(session, cookie)
+    for image_id in image_ids:
+        reply = session.capture(image_id)
 
-        if "refused" in reply.lower():
-            return Result(name, False, f"capture {cookie} refused: {reply.strip()}")
+        if reply.status != Status.OK:
+            return Result(name, False, f"capture {image_id} refused: {reply.text}")
 
-    session.data = connect(DATA_PORT, REPLY_TIMEOUT)
-    received = receive_in_order(session, cookies)
+    session.open_data()
+    received = [header.image_id for header in receive_in_order(session, len(image_ids))]
 
-    if received != cookies:
-        return Result(name, False, f"expected {cookies}, received {received}")
+    if received != image_ids:
+        return Result(name, False, f"expected {image_ids}, received {received}")
 
     return Result(name, True, f"received {received}")
 
@@ -575,20 +499,22 @@ def resent_after_kill_check(session: Session) -> Result:
     name = "6.2 a frame cut off by a killed data client arrives again, whole"
 
     session.capture(611)
+    cut = receive_part_of_frame(session)
 
-    session.data.settimeout(FRAME_TIMEOUT)
-    header = FrameHeader(*FRAME_HEADER.unpack(recv_exact(session.data, FRAME_HEADER.size)))
-    recv_exact(session.data, min(1024 * 1024, header.bytesused // 2))
-
+    assert session.data is not None
     close_abruptly(session.data)
+    session.data = None
 
-    session.data = connect(DATA_PORT, REPLY_TIMEOUT)
-    received = receive_in_order(session, [611])
+    session.open_data()
+    header, body = session.receive_frame()
 
-    if received != [611]:
-        return Result(name, False, f"expected frame 611 first, received {received}")
+    if header.image_id != 611 or header.frame_seq != cut.frame_seq:
+        return Result(name, False, f"expected frame 611 first, received image ID {header.image_id}")
 
-    return Result(name, True, f"frame 611 received in full ({header.bytesused} bytes)")
+    if len(body) != cut.bytesused:
+        return Result(name, False, f"frame 611 arrived with {len(body)} of {cut.bytesused} bytes")
+
+    return Result(name, True, f"frame 611 received in full ({header.bytesused} bytes, attempt {header.attempt})")
 
 
 def refused_when_full_check(session: Session) -> Result:
@@ -596,20 +522,20 @@ def refused_when_full_check(session: Session) -> Result:
 
     name = "6.3 captures refused once every buffer is full; all delivered after reconnecting"
 
-    session.data.close()
+    session.close_data()
     time.sleep(SETTLE)
 
     accepted: list[int] = []
     refusal = ""
 
-    for cookie in range(620, 660):
-        reply = capture_reply(session, cookie)
+    for image_id in range(620, 660):
+        reply = session.capture(image_id)
 
-        if "refused" in reply.lower():
-            refusal = reply.strip()
+        if reply.status != Status.OK:
+            refusal = reply.text
             break
 
-        accepted.append(cookie)
+        accepted.append(image_id)
 
     if not refusal:
         return Result(name, False, f"{len(accepted)} captures accepted and none refused")
@@ -619,8 +545,8 @@ def refused_when_full_check(session: Session) -> Result:
 
     full = buffer_counts(session)
 
-    session.data = connect(DATA_PORT, REPLY_TIMEOUT)
-    received = receive_in_order(session, accepted)
+    session.open_data()
+    received = [header.image_id for header in receive_in_order(session, len(accepted))]
 
     time.sleep(SETTLE)
     after = buffer_counts(session)
@@ -640,9 +566,13 @@ def no_leak_check(session: Session) -> Result:
 
     name = "6.4 200 captures in a row leave every buffer free"
 
-    for cookie in range(1000, 1200):
-        session.capture(cookie)
-        session.receive_frame(cookie)
+    for image_id in range(1000, 1200):
+        reply = session.capture(image_id)
+
+        if reply.status != Status.OK:
+            return Result(name, False, f"capture {image_id} refused: {reply.text}")
+
+        receive_image(session, image_id)
 
     time.sleep(SETTLE)
     counts = buffer_counts(session)
@@ -654,73 +584,19 @@ def no_leak_check(session: Session) -> Result:
 
 
 def recover(session: Session) -> None:
-    """After a check, put the session back in a known state, even if the check failed part way: every held
-    frame received and thrown away, so every buffer is free, and a fresh data connection."""
+    """After a check, put the session back in a known state, even if the check failed part way: a fresh data
+    connection (a frame cut off on the old one is sent again from its start), and every held frame received and
+    acknowledged, so every buffer is free."""
 
-    if session.data.fileno() == -1:
-        session.data = connect(DATA_PORT, REPLY_TIMEOUT)
-        time.sleep(SETTLE)
-
-    deadline = time.monotonic() + FRAME_TIMEOUT
-    session.data.settimeout(1.0)
-
-    try:
-        while time.monotonic() < deadline:
-            counts = buffer_counts(session)
-
-            # Everything sent. Bytes may still be unread, so start the next check on a fresh connection.
-            if counts.free == counts.total:
-                session.data.close()
-                session.data = connect(DATA_PORT, REPLY_TIMEOUT)
-                time.sleep(SETTLE)
-                return
-
-            try:
-                session.data.recv(4 * 1024 * 1024)
-
-            except socket.timeout:
-                pass
-
-    finally:
-        session.data.settimeout(REPLY_TIMEOUT)
+    session.close_data()
+    session.open_data()
+    session.drain_frames(FRAME_TIMEOUT)
 
 
 def run_stage6(binary: Path, log_dir: Path) -> list[Result]:
-    results: list[Result] = []
-    server: Server | None = None
-
-    try:
-        started, server, session = start_check("6 start", binary, log_dir / "pi_check_stage6.log")
-        results.append(started)
-
-        if session is None:
-            return results
-
-        for check in (held_until_connected_check, resent_after_kill_check, refused_when_full_check, no_leak_check):
-            try:
-                results.append(check(session))
-
-            except (OSError, ConnectionError, struct.error) as error:
-                results.append(Result(f"6 {check.__name__}", False, f"{type(error).__name__}: {error}"))
-
-            # A failed check mustn't leave frames held or the data socket closed for the next one.
-            try:
-                recover(session)
-
-            except (OSError, ConnectionError) as error:
-                results.append(Result(f"6 recovery after {check.__name__}", False, f"{type(error).__name__}: {error}"))
-
-        results.append(stop_check("6 SIGTERM shutdown", server, session, signal.SIGTERM, "SIGTERM"))
-
-        return results
-
-    except OSError as error:
-        results.append(Result("6 unexpected network error", False, str(error)))
-        return results
-
-    finally:
-        if server is not None:
-            server.kill()
+    return run_one_server("6", binary, log_dir / "pi_check_stage6.log",
+                          [held_until_connected_check, resent_after_kill_check, refused_when_full_check,
+                           no_leak_check], recover)
 
 
 # Stage 7
@@ -735,33 +611,6 @@ CAMERA_OPEN_TIMEOUT = 30.0  # a retry, then the warm-up
 # Programs that hold the camera until stopped, and how to run them that way: no preview, no time limit.
 CAMERA_HOLDERS = (["rpicam-hello", "--nopreview", "--timeout", "0"],
                   ["libcamera-hello", "--nopreview", "--timeout", "0"])
-
-
-def read_for(sock: socket.socket, seconds: float) -> str:
-    """Everything that arrives on a socket within the given time."""
-
-    text = ""
-    deadline = time.monotonic() + seconds
-
-    try:
-        while time.monotonic() < deadline:
-            sock.settimeout(max(0.1, deadline - time.monotonic()))
-
-            try:
-                received = sock.recv(4096)
-
-            except socket.timeout:
-                break
-
-            if not received:
-                break
-
-            text += received.decode(errors="replace")
-
-    finally:
-        sock.settimeout(REPLY_TIMEOUT)
-
-    return text
 
 
 def is_sim(binary: Path) -> bool:
@@ -840,29 +689,31 @@ def no_camera_check(server: Server, session: Session) -> Result:
     if not server.alive():
         return Result(name, False, f"the server exited (code {server.process.returncode})")
 
-    # A new message client is told, with no command sent.
-    listener = connect(MESSAGE_PORT, REPLY_TIMEOUT)
+    # A new message client is told, with no command sent: its first message is the camera's state.
+    listener = MessageListener(HOST, MESSAGE_PORT, 0x7E57)
 
     try:
-        greeting = read_for(listener, REPLY_TIMEOUT)
+        listener.read_for(REPLY_TIMEOUT)
 
     finally:
         listener.close()
 
-    if "no camera" not in greeting.lower():
-        return Result(name, False, f"a new message client was not told there is no camera (got {greeting!r})")
+    greeting = listener.messages[0] if listener.messages else None
 
-    reply = capture_reply(session, 701)
+    if greeting is None or greeting.event != Event.CAMERA_UNAVAILABLE or "no camera" not in greeting.text.lower():
+        return Result(name, False, f"a new message client was not told there is no camera (got {greeting})")
 
-    if "refused" not in reply.lower() or "no camera" not in reply.lower():
-        return Result(name, False, f"capture not refused with the reason (got {reply!r})")
+    reply = session.capture(701)
+
+    if reply.status != Status.ERROR or "no camera" not in reply.text.lower():
+        return Result(name, False, f"capture not refused with the reason (got {reply.text!r})")
 
     status = session.status()
 
-    if "Camera: none" not in status:
-        return Result(name, False, f"STATUS doesn't say there is no camera (got {status!r})")
+    if status.get("camera") != "unavailable":
+        return Result(name, False, f"STATUS doesn't say there is no camera (got {status})")
 
-    return Result(name, True, f"up after {NO_CAMERA_RUN:.0f} s; told: {greeting.strip()!r}; capture: {reply.strip()!r}")
+    return Result(name, True, f"up after {NO_CAMERA_RUN:.0f} s; told: {greeting.text!r}; capture: {reply.text!r}")
 
 
 def camera_returns_check(session: Session) -> Result:
@@ -871,23 +722,21 @@ def camera_returns_check(session: Session) -> Result:
     name = "7.3 once the camera is free the server opens it by itself, and a capture arrives"
 
     started = time.monotonic()
-    status = ""
 
-    while "Camera: open" not in status:
+    while session.status().get("camera") != "available":
         if time.monotonic() - started > CAMERA_OPEN_TIMEOUT:
-            return Result(name, False, f"not open within {CAMERA_OPEN_TIMEOUT:.0f} s (STATUS: {status!r})")
+            return Result(name, False, f"not open within {CAMERA_OPEN_TIMEOUT:.0f} s")
 
         time.sleep(1.0)
-        status = session.status()
 
     seconds = time.monotonic() - started
 
-    reply = capture_reply(session, 702)
+    reply = session.capture(702)
 
-    if "refused" in reply.lower() or "error" in reply.lower():
-        return Result(name, False, f"capture refused after the camera opened (got {reply!r})")
+    if reply.status != Status.OK:
+        return Result(name, False, f"capture refused after the camera opened (got {reply.text!r})")
 
-    header = session.receive_frame(702)
+    header = receive_image(session, 702)
 
     return Result(name, True, f"open after {seconds:.0f} s; frame of {header.bytesused} bytes received")
 
@@ -930,14 +779,14 @@ def run_stage7(binary: Path, log_dir: Path) -> list[Result]:
 
             results.append(camera_returns_check(session))
 
-        except (OSError, ConnectionError, struct.error) as error:
+        except CHECK_ERRORS as error:
             results.append(Result("7 camera checks", False, f"{type(error).__name__}: {error}"))
 
         results.append(stop_check("7 SIGTERM shutdown", server, session, signal.SIGTERM, "SIGTERM"))
 
         return results
 
-    except OSError as error:
+    except CHECK_ERRORS as error:
         results.append(Result("7 unexpected network error", False, str(error)))
         return results
 
@@ -949,42 +798,118 @@ def run_stage7(binary: Path, log_dir: Path) -> list[Result]:
             stop_holder(holder)
 
 
-def run_stage5(binary: Path, log_dir: Path) -> list[Result]:
-    results: list[Result] = []
-    server: Server | None = None
+# Stage 8
 
-    try:
-        started, server, session = start_check("5 start", binary, log_dir / "pi_check_stage5.log")
-        results.append(started)
 
-        if session is None:
-            return results
+def ack_releases_buffer_check(session: Session) -> Result:
+    """A frame's buffer is held until its acknowledgement, and freed by it."""
 
-        for check in (reconnect_each_port_check, second_listener_check, killed_mid_frame_check):
-            try:
-                results.append(check(session))
+    name = "8.1 a buffer stays in use until its frame is acknowledged, and is freed by the acknowledgement"
 
-            except (OSError, ConnectionError, struct.error) as error:
-                results.append(Result(f"5 {check.__name__}", False, f"{type(error).__name__}: {error}"))
+    reply = session.capture(801)
 
-        results.append(stop_check("5 SIGTERM shutdown", server, session, signal.SIGTERM, "SIGTERM"))
+    if reply.status != Status.OK:
+        return Result(name, False, f"capture refused: {reply.text}")
 
-        return results
+    header, _ = session.receive_frame(acknowledge=False)
 
-    except OSError as error:
-        results.append(Result("5 unexpected network error", False, str(error)))
-        return results
+    # Received in full, not acknowledged: still in flight, however long it waits.
+    time.sleep(2.0)
+    waiting = buffer_counts(session)
 
-    finally:
-        if server is not None:
-            server.kill()
+    if waiting.in_flight != 1 or waiting.free != waiting.total - 1:
+        return Result(name, False, f"before the acknowledgement: {waiting}")
+
+    data_socket(session).sendall(ACK)
+
+    delivered = session.messages.wait_for_event(Event.FRAME_DELIVERED, header.frame_seq, REPLY_TIMEOUT)
+    after = buffer_counts(session)
+
+    if after.free != after.total:
+        return Result(name, False, f"after the acknowledgement: {after}")
+
+    return Result(name, True, f"in flight for 2 s until acknowledged, then freed; told: {delivered.text!r}")
+
+
+def unacknowledged_resent_check(session: Session) -> Result:
+    """A frame received but not acknowledged is sent again after the data client reconnects."""
+
+    name = "8.2 a frame received but not acknowledged is sent again, whole, after reconnecting"
+
+    session.capture(811)
+    first, first_body = session.receive_frame(acknowledge=False)
+
+    # A clean close, after the whole frame: only the acknowledgement is missing.
+    session.close_data()
+    session.open_data()
+
+    again, again_body = session.receive_frame()
+
+    if again.frame_seq != first.frame_seq or again.image_id != 811:
+        return Result(name, False, f"expected frame_seq {first.frame_seq} again, got {again.frame_seq}")
+
+    if again.attempt != first.attempt + 1:
+        return Result(name, False, f"attempt {first.attempt}, then {again.attempt}")
+
+    if again_body != first_body:
+        return Result(name, False, "the resent frame's bytes differ")
+
+    return Result(name, True, f"frame {again.frame_seq} sent again (attempt {first.attempt} then {again.attempt}), "
+                              f"{len(again_body)} bytes, identical")
+
+
+def fourcc_text(value: int) -> str:
+    text = value.to_bytes(4, "little").decode("ascii", errors="replace")
+
+    return text if text.isprintable() else f"0x{value:08X}"
+
+
+def header_describes_frame_check(session: Session) -> Result:
+    """The frame header carries the image's layout and the settings it was taken with."""
+
+    name = "8.3 each frame's header describes the image and the settings it was taken with"
+
+    session.set_exposure(12_345)
+    session.set_gain(1.5)
+
+    session.capture(821)
+    header = receive_image(session, 821)
+
+    session.set_exposure(10_000)
+    session.set_gain(2.0)
+
+    layout = (f"{header.width}x{header.height}, stride {header.stride}, {fourcc_text(header.pixel_format)}, "
+              f"modifier 0x{header.format_modifier:016X}")
+
+    if header.status != FrameStatus.OK:
+        return Result(name, False, f"frame status {header.status.name}")
+
+    if header.width == 0 or header.height == 0 or header.stride == 0 or header.pixel_format == 0:
+        return Result(name, False, f"layout missing: {layout}")
+
+    if header.bytesused > header.stride * header.height:
+        return Result(name, False, f"{header.bytesused} bytes is more than stride x height ({layout})")
+
+    # The camera may round the exposure to its line time, so only roughly.
+    if abs(header.exposure - 12_345) > 200 or abs(header.analogue_gain - 1.5) > 0.1:
+        return Result(name, False, f"taken with exposure {header.exposure} us, gain {header.analogue_gain:.2f}; "
+                                   f"asked for 12345 us, 1.5")
+
+    return Result(name, True, f"{layout}; {header.bytesused} bytes; exposure {header.exposure} us, "
+                              f"gain {header.analogue_gain:.2f}")
+
+
+def run_stage8(binary: Path, log_dir: Path) -> list[Result]:
+    return run_one_server("8", binary, log_dir / "pi_check_stage8.log",
+                          [ack_releases_buffer_check, unacknowledged_resent_check, header_describes_frame_check],
+                          recover)
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--server", type=Path, default=Path("server/build/server"), help="the server binary")
     parser.add_argument("--logs", type=Path, default=Path("/tmp"), help="folder for the server's log files")
-    parser.add_argument("--stage", choices=["4", "5", "6", "7", "all"], default="all",
+    parser.add_argument("--stage", choices=["4", "5", "6", "7", "8", "all"], default="all",
                         help="which stage's checks to run (default: all of them)")
     parser.add_argument("--server-args", default="", help="extra arguments for the server, e.g. server_sim's options")
     args = parser.parse_args()
@@ -1000,19 +925,15 @@ def main() -> int:
         print(f"Something is already listening on port(s) {busy}. Stop any running server first.")
         return 2
 
+    stages: dict[str, Callable[[Path, Path], list[Result]]] = {
+        "4": run_stage4, "5": run_stage5, "6": run_stage6, "7": run_stage7, "8": run_stage8,
+    }
+
     results: list[Result] = []
 
-    if args.stage in ("4", "all"):
-        results += run_stage4(args.server, args.logs)
-
-    if args.stage in ("5", "all"):
-        results += run_stage5(args.server, args.logs)
-
-    if args.stage in ("6", "all"):
-        results += run_stage6(args.server, args.logs)
-
-    if args.stage in ("7", "all"):
-        results += run_stage7(args.server, args.logs)
+    for stage, run in stages.items():
+        if args.stage in (stage, "all"):
+            results += run(args.server, args.logs)
 
     print()
     for result in results:

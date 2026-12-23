@@ -47,7 +47,7 @@ add_executable(server
         constants.h
         servers.h
         pending_frames.h
-        serialisation.h
+        protocol.h
 )
 
 
@@ -125,6 +125,7 @@ add_executable(server_tests
         tests/test_frame_send_server.cpp
         tests/test_message_server.cpp
         tests/test_pending_frames.cpp
+        tests/test_protocol.cpp
         tests/test_tcp_server.cpp
         rc_utils.cpp
 )

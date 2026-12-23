@@ -22,10 +22,14 @@
 #include "camera_backend.h"
 
 
+// The simulated stream: 8-bit Bayer (DRM "RGGB", linear), SIM_STRIDE bytes per row, no padding.
+constexpr uint32_t SIM_STRIDE = 1024;
+
+
 struct SimOptions
 {
     size_t buffers = 2;
-    size_t frameBytes = 1024 * 1024;
+    size_t frameBytes = 1024 * 1024;   // rows of SIM_STRIDE bytes; the last may be short
 
     int failOpens = 0;            // the first N opens fail
     int startupFrames = 3;        // after each open, the first N frames are startup frames
@@ -51,6 +55,7 @@ public:
     size_t bufferCount() const override;
     const std::vector<std::span<const std::byte>>& planes(int buffer) const override;
 
+    StreamFormat format() const override;
     std::string description() const override;
 
 private:

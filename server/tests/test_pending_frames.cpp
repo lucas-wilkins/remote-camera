@@ -94,7 +94,9 @@ TEST(pending_frames_in_flight_goes_back_to_ready_on_disconnect)
     capture_ready(frames, 1);
     capture_ready(frames, 2);
 
-    CHECK_EQ(frames.startSend()->image_id, uint64_t{1});
+    const std::optional<Frames::Frame> first = frames.startSend();
+    CHECK_EQ(first->image_id, uint64_t{1});
+    CHECK_EQ(first->attempt, uint16_t{0});
     CHECK_EQ(frames.counts().inFlight, size_t{1});
 
     frames.resetInFlight();
@@ -102,8 +104,11 @@ TEST(pending_frames_in_flight_goes_back_to_ready_on_disconnect)
     CHECK_EQ(frames.counts().inFlight, size_t{0});
     CHECK_EQ(frames.counts().ready, size_t{2});
 
-    // The same frame is sent again, first.
-    CHECK_EQ(frames.startSend()->image_id, uint64_t{1});
+    // The same frame is sent again, first, as its next attempt.
+    const std::optional<Frames::Frame> again = frames.startSend();
+    CHECK_EQ(again->image_id, uint64_t{1});
+    CHECK_EQ(again->frame_seq, first->frame_seq);
+    CHECK_EQ(again->attempt, uint16_t{1});
 }
 
 
@@ -144,46 +149,6 @@ TEST(pending_frames_abandon_and_discard_free_only_capturing_frames)
     CHECK(frames.startSend().has_value());
     CHECK(!frames.discard(ready).has_value());
     CHECK_EQ(frames.counts().inFlight, size_t{1});
-}
-
-
-TEST(pending_frames_discard_capturing_keeps_captured_frames)
-{
-    Frames frames(int_handles(5), 1);
-
-    // A camera lost with frames in it: 1 in flight, 1 Ready, and 2 still Capturing between them.
-    capture_ready(frames, 10);
-    frames.acquire(11);
-    capture_ready(frames, 12);
-    frames.acquire(13);
-
-    CHECK(frames.startSend().has_value());
-
-    const std::vector<Frames::Frame> lost = frames.discardCapturing();
-
-    std::vector<uint64_t> lostIds;
-
-    for (const Frames::Frame& frame : lost)
-        lostIds.push_back(frame.image_id);
-
-    CHECK(lostIds == (std::vector<uint64_t>{11, 13}));
-
-    // The captured frames are untouched, still in order, and the lost ones' handles are free again.
-    const Frames::Counts counts = frames.counts();
-    CHECK_EQ(counts.capturing, size_t{0});
-    CHECK_EQ(counts.ready, size_t{1});
-    CHECK_EQ(counts.inFlight, size_t{1});
-    CHECK_EQ(counts.free, size_t{3});
-
-    CHECK_EQ(frames.release()->image_id, uint64_t{10});
-    CHECK_EQ(frames.startSend()->image_id, uint64_t{12});
-    CHECK(frames.release().has_value());
-
-    CHECK(frames.empty());
-    CHECK_EQ(frames.counts().free, size_t{5});
-
-    // Nothing Capturing: nothing discarded.
-    CHECK(frames.discardCapturing().empty());
 }
 
 
