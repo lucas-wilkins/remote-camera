@@ -58,6 +58,7 @@ TEST(protocol_struct_sizes)
     CHECK_EQ(sizeof(MessageHeader), size_t{34});
     CHECK_EQ(sizeof(ImageDataHeader), size_t{79});
     CHECK_EQ(sizeof(DataAck), size_t{4});
+    CHECK_EQ(sizeof(Goodbye), size_t{13});
 }
 
 
@@ -177,6 +178,12 @@ TEST(protocol_image_header_vector)
 TEST(protocol_ack_vector)
 {
     CHECK(bytesOf(DataAck{ACK_MAGIC}) == hex("52 41 43 4b"));
+}
+
+
+TEST(protocol_goodbye_vector)
+{
+    CHECK(encodeGoodbye(GoodbyeReason::Replaced, 0x0123456789ABCDEF) == hex("52 42 59 45 01 ef cd ab 89 67 45 23 01"));
 }
 
 

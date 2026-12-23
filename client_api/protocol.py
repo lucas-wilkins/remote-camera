@@ -20,6 +20,7 @@ from .errors import ProtocolError
 HELLO_MAGIC = 0x4D414352  # b"RCAM"
 IMAGE_MAGIC = 0x474D4952  # b"RIMG"
 ACK_MAGIC = 0x4B434152    # b"RACK"
+GOODBYE_MAGIC = 0x45594252  # b"RBYE"
 
 PROTOCOL_VERSION = 1
 
@@ -58,6 +59,10 @@ class FrameStatus(IntEnum):
     CAMERA_ERROR = 2
 
 
+class GoodbyeReason(IntEnum):
+    REPLACED = 1    # a newer client, with a different client_id, completed its handshake
+
+
 # --- Limits (protocol.md §2) ------------------------------------------------------
 
 MAX_CONTROL_PAYLOAD = 4096
@@ -78,6 +83,8 @@ CONTROL_HEADER = struct.Struct("<BII")            # 9 bytes
 MESSAGE_HEADER = struct.Struct("<QIQQBBI")        # 34 bytes
 IMAGE_HEADER = struct.Struct("<IQQBHQIqqfIIIIQ")  # 79 bytes
 DATA_ACK = struct.Struct("<I")                    # 4 bytes
+GOODBYE = struct.Struct("<IBQ")                   # 13 bytes
+MAGIC = struct.Struct("<I")                       # the first 4 bytes of every struct
 
 ACK_BYTES: bytes = DATA_ACK.pack(ACK_MAGIC)
 
@@ -135,6 +142,26 @@ def check_server_hello(data: bytes, role: Role) -> Hello:
 
 
 # --- Control frames (protocol.md §4) -----------------------------------------------
+
+@dataclass(frozen=True)
+class Goodbye:
+    """Sent by the server on the control or data socket just before it closes it (protocol.md §3.5)."""
+
+    reason: GoodbyeReason
+    by_client_id: int     # the client that replaced this one
+
+    def pack(self) -> bytes:
+        return GOODBYE.pack(GOODBYE_MAGIC, self.reason, self.by_client_id)
+
+    @classmethod
+    def unpack(cls, data: bytes) -> "Goodbye":
+        magic, reason, by_client_id = GOODBYE.unpack(data)
+
+        if magic != GOODBYE_MAGIC:
+            raise ProtocolError(f"bad Goodbye magic 0x{magic:08X}")
+
+        return cls(decode_enum(GoodbyeReason, reason, "Goodbye reason"), by_client_id)
+
 
 @dataclass(frozen=True)
 class ControlHeader:

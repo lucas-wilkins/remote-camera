@@ -5,11 +5,12 @@ import threading
 from collections import deque
 from collections.abc import Callable
 
-from .errors import FrameFailedError
+from .errors import FrameFailedError, ReplacedError
 from .events import (ConnectionEvent, ConnectionState, Dispatcher, ListenerError, Listeners, PullBuffer,
                      Subscription)
 from .frame import Frame, FrameFailed
-from .protocol import ACK_BYTES, IMAGE_HEADER, FrameStatus, ImageHeader, Role
+from .protocol import (ACK_BYTES, GOODBYE, GOODBYE_MAGIC, IMAGE_HEADER, MAGIC, FrameStatus, Goodbye, GoodbyeReason,
+                       ImageHeader, Role)
 from .transport import ConnectionConfig, Link, Stopped, new_client_id, recv_exact
 
 # How many recent frame_seq values are remembered to recognise resent frames.
@@ -31,6 +32,12 @@ class DataClient:
     ``wait_for_frame()``. At most ``queue_size`` frames are held this way; when the queue is
     full the reader stops before acknowledging, so the server holds the next frame instead
     of anything being dropped.
+
+    If another data client takes over the data port, the server says so, and this client
+    stops for good instead of reconnecting and taking the port back: a CLOSED event whose
+    reason names the new client. Frames already received are still handed on; after them,
+    ``wait_for_frame`` raises ``ReplacedError``. A frame this client had received but not
+    yet acknowledged is sent to the new client as well.
     """
 
     def __init__(self, config: ConnectionConfig | None = None, *, client_id: int | None = None,
@@ -58,6 +65,9 @@ class DataClient:
         # Recently received frame_seq values, to recognise resends.
         self._seen_order: deque[int] = deque()
         self._seen: set[int] = set()
+
+        # Set once another data client has replaced this one; empty until then.
+        self._replaced_reason = ""
 
         self._link = Link(name="data", config=self.config, port=self.config.data_port, role=Role.DATA,
                           client_id=self.client_id, nodelay=True, serve=self._serve,
@@ -112,6 +122,12 @@ class DataClient:
     @property
     def connected(self) -> bool:
         return self._link.connected
+
+    @property
+    def replaced(self) -> bool:
+        """True once another data client has taken over the data port; this one has stopped."""
+
+        return bool(self._replaced_reason)
 
     def wait_connected(self, timeout: float | None = None) -> bool:
         return self._link.wait_connected(timeout)
@@ -173,7 +189,15 @@ class DataClient:
 
         while True:
 
-            header = ImageHeader.unpack(recv_exact(sock, IMAGE_HEADER.size, stop))
+            # A frame header, or a Goodbye: they differ from the first 4 bytes, their magic number.
+            start = recv_exact(sock, MAGIC.size, stop)
+            (magic,) = MAGIC.unpack(start)
+
+            if magic == GOODBYE_MAGIC:
+                self._goodbye(Goodbye.unpack(start + recv_exact(sock, GOODBYE.size - MAGIC.size, stop)))
+                raise Stopped()
+
+            header = ImageHeader.unpack(start + recv_exact(sock, IMAGE_HEADER.size - MAGIC.size, stop))
             body = recv_exact(sock, header.bytesused, stop) if header.bytesused else b""
 
             if header.frame_seq in self._seen:
@@ -194,6 +218,14 @@ class DataClient:
 
             sock.sendall(ACK_BYTES)
 
+    def _goodbye(self, goodbye: Goodbye) -> None:
+        """Runs on the data reader thread: stop for good."""
+
+        if goodbye.reason == GoodbyeReason.REPLACED:
+            self._replaced_reason = f"replaced by data client 0x{goodbye.by_client_id:016X}"
+
+        self._link.retire(self._replaced_reason)
+
     def _route(self, item: DataItem) -> None:
 
         if isinstance(item, Frame):
@@ -209,6 +241,10 @@ class DataClient:
                 self._pull.put(item)
 
         elif isinstance(item, ConnectionEvent):
+            # Posted after every frame received before it, so wait_for_frame hands those out first.
+            if item.state == ConnectionState.CLOSED and self._replaced_reason:
+                self._pull.fail(ReplacedError(self._replaced_reason))
+
             self._connections.call(item)
 
         else:

@@ -29,6 +29,7 @@ This is the byte-exact specification of the protocol between the remote-camera s
 | `HELLO_MAGIC` | `52 43 41 4D` (`"RCAM"`) | `0x4D414352` | `Hello` |
 | `IMAGE_MAGIC` | `52 49 4D 47` (`"RIMG"`) | `0x474D4952` | `ImageDataHeader` |
 | `ACK_MAGIC` | `52 41 43 4B` (`"RACK"`) | `0x4B434152` | `DataAck` |
+| `GOODBYE_MAGIC` | `52 42 59 45` (`"RBYE"`) | `0x45594252` | `Goodbye` |
 
 ### Version
 
@@ -69,6 +70,10 @@ This is the byte-exact specification of the protocol between the remote-camera s
 | `OK` | 0 | `bytesused` bytes of image data |
 | `CANCELLED` | 1 | none; `bytesused` is 0 |
 | `CAMERA_ERROR` | 2 | none; `bytesused` is 0 |
+
+| `GoodbyeReason` | Value | Meaning |
+|---|---|---|
+| `REPLACED` | 1 | a newer client on the same port, with a different `client_id`, has completed its handshake |
 
 ### Limits
 
@@ -123,7 +128,7 @@ After this, the port's own traffic starts (§4–§6).
 
 A new connection always goes through the handshake on its own first. A connection that fails its handshake (a port scanner, a stray `telnet`) never disturbs the clients already there. **Once its `Hello` is valid:**
 
-- **Control and data ports: newest client wins.** The new client replaces the existing one, whose socket the server then closes.
+- **Control and data ports: newest client wins.** The new client replaces the existing one, whose socket the server then closes. A replaced client with a different `client_id` is first sent a `Goodbye` (§3.5), so that it stops instead of reconnecting and taking the port back.
 - **Message port: the new client is added.** Two exceptions, both to cope with a client reconnecting before the server has noticed its old connection is dead:
   1. If an existing message connection has the same `client_id`, it is closed and replaced.
   2. If `MAX_MESSAGE_CLIENTS` connections are already open, the oldest is closed to make room.
@@ -141,6 +146,24 @@ Either side ends a connection on any of these, and the server goes back to waiti
 - on the message port, more than `MAX_QUEUED_MESSAGES` messages waiting for it.
 
 A protocol error is never answered on the socket where it happened. The server logs it locally and, if it can, sends an `ERROR` message on the message socket.
+
+### 3.5 `Goodbye`: 13 bytes, server to client (control and data ports)
+
+When a control or data client is replaced (§3.3) by one with a **different** `client_id`, the server writes a `Goodbye` to the old socket, without waiting, and then closes it.
+
+| Offset | Size | Type | Field | Value |
+|---|---|---|---|---|
+| 0 | 4 | `uint32` | `magic` | `GOODBYE_MAGIC` |
+| 4 | 1 | `uint8` | `reason` | `GoodbyeReason` |
+| 5 | 8 | `uint64` | `by_client_id` | the `client_id` of the client that replaced this one |
+
+Python: `"<IBQ"`. C++: `static_assert(sizeof(Goodbye) == 13)`.
+
+- **Control port:** the control socket otherwise carries nothing from the server to the client, so any other bytes there are a protocol error.
+- **Data port:** it comes between frames, never inside one, because the server writes each frame whole before it looks for new clients. A data client tells it from an `ImageDataHeader` by the first 4 bytes, the magic number. A frame the old client had received but not yet acknowledged is sent to the new client too (§6.3), so both may have a copy; nothing is lost.
+- **No `Goodbye` for the same `client_id`.** That is the same client reconnecting, for example after a network blip; its old connection is most likely dead.
+- **It is best effort.** If the old connection is half-open the `Goodbye` never arrives, and the old client behaves as after any other disconnect.
+- **A client that receives `Goodbye(REPLACED)` stops for good** instead of reconnecting: without this, two programs would replace each other for as long as both ran, since each reconnects automatically. A control client closes its control socket and its own message socket, and fails any command still waiting for its reply. A data client keeps the frames it already has, and stops.
 
 ## 4. Control port
 
@@ -370,7 +393,7 @@ One data connection at a time, after a successful handshake.
 
 ### 6.4 Data client rules
 
-1. Read the 79-byte header and check `magic`. If it's wrong, the stream is out of sync: close and reconnect.
+1. Read the first 4 bytes. `GOODBYE_MAGIC`: read the rest of the `Goodbye` (§3.5) and stop. Otherwise read the rest of the 79-byte header and check `magic`. If it's wrong, the stream is out of sync: close and reconnect.
 2. If `bytesused > MAX_FRAME_BYTES`, it's a protocol error: close and reconnect.
 3. Read exactly `bytesused` bytes of body. If the connection fails before then, discard the partial frame; it will be sent again from its start.
 4. Once the whole frame is in memory the client owns, send **exactly one** `DataAck`. Do this for every frame received, including duplicates and failed frames, and send no other acknowledgements.
@@ -452,6 +475,11 @@ a4 a3 a2 a1 00 01 00 15 8d 3a 93 75 e4 12 18 00
 52 41 43 4b
 ```
 
+**`Goodbye`** (`REPLACED`, `by_client_id` `0x0123456789ABCDEF`):
+```
+52 42 59 45 01 ef cd ab 89 67 45 23 01
+```
+
 ## 9. Example sessions
 
 **Capture, with the control and data clients on different machines:**
@@ -506,4 +534,5 @@ data client  → data:    DataAck                   (seq N already received: cop
 - **`request_id` 0 is reserved** to mean "none" (for unprompted messages).
 - **Several message clients** (§3.3, §5.3): the message port accepts up to `MAX_MESSAGE_CLIENTS` and broadcasts every message to all of them. Control and data stay one client each.
 - **No message backlog.** improvements §3.3 kept up to 1000 messages for a reconnecting client; messages sent while no client is connected are now simply discarded (§5.3). The current camera state is sent on each new connection instead.
+- **A replaced control or data client is told** (`Goodbye`, §3.5), so two programs don't keep replacing each other.
 - **Fixed limits and timeouts** are given values: `MAX_CONTROL_PAYLOAD`, `MAX_MESSAGE_TEXT`, `MAX_QUEUED_MESSAGES`, `HANDSHAKE_TIMEOUT`, `MAX_FRAME_BYTES`.

@@ -4,7 +4,7 @@ from .camera import RemoteCamera
 from .control import CommandHandle, ControlClient
 from .data import DataClient
 from .errors import (CommandError, FrameFailedError, NotConnectedError, ProtocolError, RemoteCameraError,
-                     TimeoutError, UnsupportedFormatError)
+                     ReplacedError, TimeoutError, UnsupportedFormatError)
 from .events import (CLOSED, CONNECTED, DISCONNECTED, RECONNECTING, ConnectionEvent, ConnectionState, ListenerError,
                      Message, SocketName, Subscription)
 from .frame import Frame, FrameFailed
@@ -17,6 +17,6 @@ __all__ = [
     "Frame", "FrameFailed", "Message", "ConnectionEvent", "ConnectionState", "SocketName", "ListenerError", "Subscription",
     "FrameStatus", "MessageEvent", "MessageStatus", "parse_status_text",
     "CONNECTED", "DISCONNECTED", "RECONNECTING", "CLOSED",
-    "RemoteCameraError", "NotConnectedError", "ProtocolError", "CommandError", "TimeoutError",
+    "RemoteCameraError", "NotConnectedError", "ReplacedError", "ProtocolError", "CommandError", "TimeoutError",
     "FrameFailedError", "UnsupportedFormatError",
 ]

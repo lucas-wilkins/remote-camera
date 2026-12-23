@@ -39,6 +39,10 @@ Stage 8 checks (protocol v1):
      camera's format), and the exposure and gain it was taken with. A new exposure or gain takes up to 2
      frames to come into effect, so up to 2 extra frames are captured until one has the new values.
 
+Stage 9 checks (the rest of stage 9's Pi check is manual, or tests/pi_loss_test.py):
+  4. Ctrl-C with frames outstanding and a data client connected: the server says it is waiting, delivers them
+     all, then exits cleanly.
+
 On the PC, run against server_sim, passing its options with --server-args, e.g.
   --server server/build-wsl/server_sim --server-args="--sim-frame-bytes 18580480"
   --stage 7 --server server/build-wsl/server_sim --server-args="--sim-fail-opens 10"
@@ -940,11 +944,93 @@ def run_stage8(binary: Path, log_dir: Path) -> list[Result]:
                           recover)
 
 
+# Stage 9
+
+
+def drain_on_ctrl_c_check(binary: Path, log_dir: Path) -> list[Result]:
+    """Ctrl-C while frames are held: the server waits for the data client to take them all, then exits."""
+
+    name = "9.4 Ctrl-C with frames outstanding: the server delivers them all, then exits cleanly"
+    results: list[Result] = []
+
+    started, server, session = start_check("9 start", binary, log_dir / "pi_check_stage9.log")
+    results.append(started)
+
+    try:
+        if session is None:
+            return results
+
+        # One frame per buffer, none acknowledged yet: the first is in flight, the rest wait behind it.
+        total = buffer_counts(session).total
+        seqs: list[int] = []
+
+        for image_id in range(901, 901 + total):
+            reply = session.capture(image_id)
+
+            if reply.status != Status.OK:
+                results.append(Result(name, False, f"capture {image_id} refused: {reply.text}"))
+                return results
+
+            seqs.append(reply.frame_seq)
+
+        first, _ = session.receive_frame(acknowledge=False)
+
+        server.process.send_signal(signal.SIGINT)
+        time.sleep(1.0)
+
+        if not server.alive():
+            results.append(Result(name, False, "the server exited without delivering the frames it held"))
+            return results
+
+        # Now take them all.
+        data_socket(session).sendall(ACK)
+        received = [first.frame_seq]
+
+        for _ in range(total - 1):
+            header, _ = session.receive_frame()
+            received.append(header.frame_seq)
+
+        try:
+            code: int | None = server.process.wait(SHUTDOWN_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            code = None
+
+        log = server.log_text()
+
+        if received != seqs:
+            results.append(Result(name, False, f"received frames {received}, expected {seqs}"))
+        elif code != 0:
+            results.append(Result(name, False, f"exit code {code}" if code is not None else "didn't exit"))
+        elif "Waiting for" not in log or "All frames delivered" not in log:
+            results.append(Result(name, False, "exit code 0, but the log doesn't show it waiting, then delivering"))
+        else:
+            results.append(Result(name, True, f"waited, delivered all {total}, exit code 0"))
+
+        return results
+
+    except CHECK_ERRORS as error:
+        results.append(Result(name, False, f"{type(error).__name__}: {error}"))
+        return results
+
+    finally:
+        if session is not None:
+            try:
+                session.close()
+            except OSError:
+                pass
+
+        server.kill()
+
+
+def run_stage9(binary: Path, log_dir: Path) -> list[Result]:
+    return drain_on_ctrl_c_check(binary, log_dir)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--server", type=Path, default=Path("server/build/server"), help="the server binary")
     parser.add_argument("--logs", type=Path, default=Path("/tmp"), help="folder for the server's log files")
-    parser.add_argument("--stage", choices=["4", "5", "6", "7", "8", "all"], default="all",
+    parser.add_argument("--stage", choices=["4", "5", "6", "7", "8", "9", "all"], default="all",
                         help="which stage's checks to run (default: all of them)")
     parser.add_argument("--server-args", default="", help="extra arguments for the server, e.g. server_sim's options")
     args = parser.parse_args()
@@ -961,7 +1047,7 @@ def main() -> int:
         return 2
 
     stages: dict[str, Callable[[Path, Path], list[Result]]] = {
-        "4": run_stage4, "5": run_stage5, "6": run_stage6, "7": run_stage7, "8": run_stage8,
+        "4": run_stage4, "5": run_stage5, "6": run_stage6, "7": run_stage7, "8": run_stage8, "9": run_stage9,
     }
 
     results: list[Result] = []

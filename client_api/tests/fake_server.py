@@ -25,8 +25,8 @@ import numpy.typing as npt
 from client_api.frame import MIPI_CSI2_PACKED, fourcc
 from client_api.protocol import (ACK_MAGIC, CONTROL_HEADER, DATA_ACK, HELLO, HELLO_MAGIC, MAX_CONTROL_PAYLOAD,
                                  MAX_EXPOSURE_US, MAX_MESSAGE_CLIENTS, MAX_QUEUED_MESSAGES, PROTOCOL_VERSION,
-                                 ControlHeader, ControlType, FrameStatus, ImageHeader, MessageEvent,
-                                 MessageStatus, Role, encode_message)
+                                 ControlHeader, ControlType, FrameStatus, Goodbye, GoodbyeReason, ImageHeader,
+                                 MessageEvent, MessageStatus, Role, encode_message)
 from client_api.transport import ConnectionConfig
 
 POLL = 0.05
@@ -165,8 +165,13 @@ class FakeServer:
         self._listeners: dict[Role, socket.socket] = {}
         self._threads: list[threading.Thread] = []
         self._control_sock: socket.socket | None = None
+        self._control_client_id = 0
         self._message_conns: list[_MessageConn] = []
         self._data_sock: socket.socket | None = None
+        self._data_client_id = 0
+
+        # Held while a frame is written, so a Goodbye only ever goes between frames, as on the real server.
+        self._data_write_lock = threading.Lock()
         self._pending: deque[_FakeFrame] = deque()
         self._next_seq = random.getrandbits(64)
 
@@ -344,7 +349,7 @@ class FakeServer:
             elif role == Role.MESSAGE:
                 self._admit_message(sock, client_id)
             else:
-                self._admit_data(sock)
+                self._admit_data(sock, client_id)
 
         except OSError:
             _close(sock)
@@ -353,9 +358,18 @@ class FakeServer:
 
         with self._lock:
             old = self._control_sock
+            old_client_id = self._control_client_id
             self._control_sock = sock
+            self._control_client_id = client_id
 
+        # Newest wins; a different client is told who replaced it (protocol.md §3.5).
         if old is not None:
+            if old_client_id != client_id:
+                try:
+                    old.sendall(Goodbye(GoodbyeReason.REPLACED, client_id).pack())
+                except OSError:
+                    pass
+
             _close(old)
 
         self._control_loop(sock, client_id)
@@ -389,15 +403,25 @@ class FakeServer:
             if conn in self._message_conns:
                 self._message_conns.remove(conn)
 
-    def _admit_data(self, sock: socket.socket) -> None:
+    def _admit_data(self, sock: socket.socket, client_id: int) -> None:
 
         with self._lock:
             old = self._data_sock
+            old_client_id = self._data_client_id
             self._data_sock = sock
+            self._data_client_id = client_id
             self.data_connections += 1
             self._lock.notify_all()
 
+        # Newest wins; a different client is told who replaced it (protocol.md §3.5).
         if old is not None:
+            if old_client_id != client_id:
+                with self._data_write_lock:
+                    try:
+                        old.sendall(Goodbye(GoodbyeReason.REPLACED, client_id).pack())
+                    except OSError:
+                        pass
+
             _close(old)
 
     # --- messages ---
@@ -591,10 +615,11 @@ class FakeServer:
             cut = self._random.randrange(1, len(payload))
 
         sock.settimeout(5.0)
-        if cut is not None:
-            sock.sendall(payload[:cut])
-            raise ConnectionError("fault: connection cut partway through a frame")
-        sock.sendall(payload)
+        with self._data_write_lock:
+            if cut is not None:
+                sock.sendall(payload[:cut])
+                raise ConnectionError("fault: connection cut partway through a frame")
+            sock.sendall(payload)
 
         # Wait for the acknowledgement.
         sock.settimeout(POLL)

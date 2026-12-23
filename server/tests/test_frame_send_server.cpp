@@ -280,10 +280,11 @@ TEST(frame_server_second_client_replaces_first)
     CHECK(server.push("one"));
     CHECK_EQ(receive(first, 3), std::string("one"));
 
-    // The new client takes over once its handshake is complete, and the first is closed.
+    // The new client takes over once its handshake is complete. The first is told who replaced it, then
+    // closed.
     Client second;
     second.connect_as(server.getPort(), Role::Data, 2);
-    CHECK(first.wait_closed());
+    CHECK_EQ(first.read_until_closed(), protocol::encodeGoodbye(protocol::GoodbyeReason::Replaced, 2));
 
     CHECK(server.push("two"));
     CHECK_EQ(receive(second, 3), std::string("two"));

@@ -205,6 +205,9 @@ class PullBuffer(Generic[T]):
         self._maxlen = maxlen
         self._cond = threading.Condition()
 
+        # Once set, raised by take() whenever no waiting item matches.
+        self._failure: BaseException | None = None
+
     def put(self, item: T) -> None:
         with self._cond:
             self._items.append(item)
@@ -212,6 +215,13 @@ class PullBuffer(Generic[T]):
             if self._maxlen is not None and len(self._items) > self._maxlen:
                 self._items.popleft()
 
+            self._cond.notify_all()
+
+    def fail(self, error: BaseException) -> None:
+        """From now on, ``take`` raises ``error`` instead of waiting, once no waiting item matches."""
+
+        with self._cond:
+            self._failure = error
             self._cond.notify_all()
 
     def take(self, match: Callable[[T], bool], timeout: float | None = None) -> T:
@@ -227,6 +237,9 @@ class PullBuffer(Generic[T]):
                     if match(item):
                         del self._items[index]
                         return item
+
+                if self._failure is not None:
+                    raise self._failure
 
                 if deadline is None:
                     self._cond.wait()

@@ -1,12 +1,13 @@
 """ControlClient and MessageClient against the fake server."""
 
+import time
 from collections.abc import Callable
 
 import pytest
 
-from client_api import (CONNECTED, RECONNECTING, CommandError, ConnectionEvent, ControlClient, ListenerError,
-                        MessageClient, MessageEvent, MessageStatus, NotConnectedError, ProtocolError, SocketName,
-                        parse_status_text)
+from client_api import (CLOSED, CONNECTED, RECONNECTING, CommandError, ConnectionEvent, ControlClient,
+                        ListenerError, MessageClient, MessageEvent, MessageStatus, NotConnectedError, ProtocolError,
+                        ReplacedError, SocketName, parse_status_text)
 from client_api.events import Message
 from client_api.tests.conftest import Closeable
 from client_api.tests.fake_server import FakeServer
@@ -91,9 +92,49 @@ def test_pending_command_fails_when_connection_drops(server: FakeServer, control
 
     control.status().result(5)
 
-    # No bouncing: each socket dropped once and reconnected once.
+    # No bouncing: each socket dropped once and reconnected once. Coming back with the same
+    # client_id is not being replaced.
     assert states("control") == ["disconnected", "connected"]
     assert states("message") == ["disconnected", "connected"]
+    assert not control.replaced
+
+
+def test_replaced_client_stops_for_good(server: FakeServer,
+                                        connect_control: Callable[[], ControlClient]) -> None:
+    first = connect_control()
+
+    events: list[ConnectionEvent] = []
+    first.on_connection(events.append)
+
+    # A command still waiting for its reply when the takeover happens.
+    server.suppress_replies = True
+    waiting = first.status()
+
+    second = connect_control()
+    server.suppress_replies = False
+
+    # The first is told, and closes both sockets with the new client named as the reason.
+    reason = f"replaced by control client 0x{second.client_id:016X}"
+
+    with pytest.raises(ReplacedError, match=reason):
+        waiting.result(5)
+
+    wait_until(lambda: {e.socket for e in events if e.state == CLOSED} == {"control", "message"})
+
+    assert first.replaced
+    assert all(e.reason == reason for e in events if e.state == CLOSED)
+
+    with pytest.raises(ReplacedError):
+        first.status()
+
+    # It doesn't come back to take the port: the second keeps it.
+    time.sleep(2)
+
+    assert second.connected
+    assert not second.replaced
+    assert [e.state for e in events if e.socket == "control"][-1] == CLOSED
+
+    second.status().result(5)
 
 
 def test_wrong_server_version_rejected(server: FakeServer, to_close: list[Closeable]) -> None:

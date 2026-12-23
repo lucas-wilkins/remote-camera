@@ -603,6 +603,11 @@ protected:
 
 private:
 
+    // A client that completed its handshake is about to be closed because a newer one replaced it: tell it
+    // so (§3.5), unless the new one is the same client reconnecting. Its socket is still open.
+    void replacing(int fd, uint64_t clientId, uint64_t newClientId);
+
+
     void serve() override;
     std::optional<NewClient> waitForClient();
 
@@ -615,6 +620,22 @@ private:
     // Worker thread only: a new client, served as soon as the current one is closed.
     std::optional<NewClient> replacement_;
 };
+
+
+inline void SingleClientServer::replacing(int fd, uint64_t clientId, uint64_t newClientId)
+{
+    // The same client reconnecting: its old connection is most likely dead, and it isn't being replaced.
+    if (clientId == newClientId)
+        return;
+
+    // Best effort, without waiting: the connection is closed straight after either way. On the data port
+    // this falls between frames, as a frame is always written whole before the server looks for new clients.
+    const std::string goodbye = protocol::encodeGoodbye(protocol::GoodbyeReason::Replaced, newClientId);
+    const ssize_t sent = ::send(fd, goodbye.data(), goodbye.size(), MSG_NOSIGNAL | MSG_DONTWAIT);
+
+    if (sent != static_cast<ssize_t>(goodbye.size()))
+        std::cout << std::format("{} server: couldn't tell client 0x{:016X} it was replaced\n", getName(), clientId);
+}
 
 
 inline int SingleClientServer::getClientFd() const
@@ -706,6 +727,7 @@ inline std::optional<TCPServer::NewClient> SingleClientServer::newest(std::vecto
 
     for (size_t i = 0; i + 1 < clients.size(); i++)
     {
+        replacing(clients[i].fd, clients[i].clientId, clients.back().clientId);
         close(clients[i].fd);
         std::cout << std::format("{} server: client 0x{:016X} replaced by a newer connection before being served\n",
             getName(), clients[i].clientId);
@@ -741,7 +763,12 @@ inline SingleClientServer::ClientEvents SingleClientServer::pollClient(short cli
     if (std::optional<NewClient> client = newest(serviceNewConnections(fds, 2)))
     {
         if (replacement_)
+        {
+            replacing(replacement_->fd, replacement_->clientId, client->clientId);
             close(replacement_->fd);
+        }
+
+        replacing(clientFd_, getClientId(), client->clientId);
 
         replacement_ = std::move(client);
         events.ended = true;

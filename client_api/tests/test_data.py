@@ -6,8 +6,9 @@ from collections.abc import Callable
 import numpy as np
 import pytest
 
-from client_api import (CommandError, ControlClient, DataClient, Frame, FrameFailed, FrameFailedError, FrameStatus,
-                        ListenerError, Message, RemoteCamera, TimeoutError)
+from client_api import (CLOSED, CommandError, ConnectionEvent, ControlClient, DataClient, Frame, FrameFailed,
+                        FrameFailedError, FrameStatus, ListenerError, Message, RemoteCamera, ReplacedError,
+                        TimeoutError)
 from client_api.protocol import IMAGE_HEADER
 from client_api.tests.conftest import Closeable
 from client_api.tests.fake_server import FakeServer
@@ -48,6 +49,42 @@ def test_wait_for_frame_in_order_and_by_image_id(make_data: MakeData, capture: C
 
     with pytest.raises(TimeoutError):
         data.wait_for_frame(timeout=0.2)
+
+
+def test_replaced_data_client_hands_out_what_it_has_then_stops(server: FakeServer, make_data: MakeData,
+                                                              capture: Capture) -> None:
+    first = make_data(4)
+    closed: list[ConnectionEvent] = []
+    first.on_connection(lambda event: closed.append(event) if event.state == CLOSED else None)
+    first.start()
+
+    # Two frames received by the first, and waiting for wait_for_frame().
+    seqs = [capture(i).frame_seq for i in (20, 21)]
+    wait_until(lambda: server.frames_delivered == 2)
+
+    second = make_data(4)
+    received: list[Frame] = []
+    second.on_frame(received.append)
+    second.start()
+
+    reason = f"replaced by data client 0x{second.client_id:016X}"
+    wait_until(lambda: first.replaced)
+
+    # What it already had still comes out, in order; after that, it says why there's nothing more.
+    assert [first.wait_for_frame(timeout=5).frame_seq for _ in seqs] == seqs
+
+    with pytest.raises(ReplacedError, match=reason):
+        first.wait_for_frame(timeout=5)
+
+    assert [event.reason for event in closed] == [reason]
+
+    # It doesn't come back: the next frame goes to the second.
+    time.sleep(2)
+
+    later = capture(22).frame_seq
+    wait_until(lambda: [frame.frame_seq for frame in received] == [later])
+
+    assert second.connected and not second.replaced
 
 
 def test_wait_for_frame_refused_with_listeners(make_data: MakeData) -> None:

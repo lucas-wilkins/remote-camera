@@ -9,6 +9,8 @@ Each test gets its own server process, on ports of its own, so tests never share
 
 from __future__ import annotations
 
+import hashlib
+import json
 import signal
 import socket
 import subprocess
@@ -28,6 +30,7 @@ if str(REPOSITORY) not in sys.path:
 
 from client_api import (ConnectionConfig, ControlClient, DataClient, Message, MessageClient,  # noqa: E402
                         parse_status_text)
+from proxy import Proxy  # noqa: E402
 
 ON_WINDOWS = sys.platform == "win32"
 
@@ -38,6 +41,11 @@ CONTROL_PORT = 10101
 MESSAGE_PORT = 10102
 DATA_PORT = 10103
 
+# Proxies in front of those ports, for tests that cut connections.
+PROXY_CONTROL_PORT = 10111
+PROXY_MESSAGE_PORT = 10112
+PROXY_DATA_PORT = 10113
+
 STARTUP_TIMEOUT = 30.0    # the camera's setup and warm-up
 SHUTDOWN_TIMEOUT = 15.0
 TIMEOUT = 20.0            # for one reply or one frame
@@ -46,6 +54,7 @@ TIMEOUT = 20.0            # for one reply or one frame
 def pytest_addoption(parser: pytest.Parser) -> None:
     parser.addoption("--server", default=str(DEFAULT_SERVER), help="the server binary")
     parser.addoption("--server-args", default="", help="extra arguments for the server, e.g. server_sim's options")
+    parser.addoption("--loss-captures", type=int, default=1000, help="captures in the loss test")
 
 
 class ServerProcess:
@@ -102,6 +111,32 @@ class ServerProcess:
         finally:
             self.process = None
 
+    def interrupt(self) -> None:
+        """Ctrl-C."""
+
+        self._signal("INT")
+
+    def wait(self, timeout: float) -> int | None:
+        """Wait for the server to exit by itself. Returns its exit code, or None if it is still running."""
+
+        if self.process is None:
+            return None
+
+        try:
+            code = self.process.wait(timeout)
+        except subprocess.TimeoutExpired:
+            return None
+
+        self.process = None
+
+        return code
+
+    def read_log(self) -> str:
+        if ON_WINDOWS:
+            return subprocess.run(["wsl", "-e", "cat", self.log_path], capture_output=True, text=True).stdout
+
+        return Path(self.log_path).read_text()
+
     def _signal(self, name: str) -> None:
         if ON_WINDOWS:
             subprocess.run(["wsl", "-e", "kill", f"-{name}", str(self.pid)], check=False)
@@ -146,6 +181,117 @@ def server(request: pytest.FixtureRequest) -> Iterator[ServerProcess]:
 def config(server: ServerProcess) -> ConnectionConfig:
     return ConnectionConfig(host=HOST, control_port=CONTROL_PORT, message_port=MESSAGE_PORT, data_port=DATA_PORT,
                             backoff=(0.2, 1.0), connect_timeout=5.0)
+
+
+@pytest.fixture
+def simulated(request: pytest.FixtureRequest) -> bool:
+    """Whether the server is server_sim, whose frames all hold the same known bytes."""
+
+    return "sim" in Path(str(request.config.getoption("--server"))).name
+
+
+def simulated_frame_digest(length: int, image_id: int) -> str:
+    """The SHA-256 of a server_sim frame of ``length`` bytes: byte i is i & 0xff, except that the first 8 bytes
+    hold the image_id (little-endian)."""
+
+    pattern = bytes(range(256))
+    data = bytearray(pattern * (length // 256) + pattern[: length % 256])
+
+    stamp = image_id.to_bytes(8, "little")[:length]
+    data[: len(stamp)] = stamp
+
+    return hashlib.sha256(data).hexdigest()
+
+
+class Proxies:
+    """A cuttable proxy in front of each server port, and a client configuration that goes through them."""
+
+    def __init__(self) -> None:
+        self.control: Proxy = Proxy(PROXY_CONTROL_PORT, HOST, CONTROL_PORT)
+        self.message: Proxy = Proxy(PROXY_MESSAGE_PORT, HOST, MESSAGE_PORT)
+        self.data: Proxy = Proxy(PROXY_DATA_PORT, HOST, DATA_PORT)
+
+    def config(self) -> ConnectionConfig:
+        return ConnectionConfig(host=HOST, control_port=PROXY_CONTROL_PORT, message_port=PROXY_MESSAGE_PORT,
+                                data_port=PROXY_DATA_PORT, backoff=(0.2, 1.0), connect_timeout=5.0)
+
+    def all(self) -> list[Proxy]:
+        return [self.control, self.message, self.data]
+
+    def close(self) -> None:
+        for proxy in self.all():
+            proxy.close()
+
+
+@pytest.fixture
+def proxies(server: ServerProcess) -> Iterator[Proxies]:
+    created = Proxies()
+
+    yield created
+
+    created.close()
+
+
+class Receiver:
+    """tests/receiver.py, a data client program, run as a separate process. Collects the frames it reports."""
+
+    def __init__(self, port: int, queue_size: int = 4, delay: float = 0.0) -> None:
+
+        script = Path(__file__).with_name("receiver.py")
+        self.process: subprocess.Popen[str] = subprocess.Popen(
+            [sys.executable, str(script), "--port", str(port), "--queue-size", str(queue_size), "--delay", str(delay)],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+
+        self._records: list[dict[str, object]] = []
+        self._changed = threading.Condition()
+
+        self._reader = threading.Thread(target=self._read, name="receiver-output", daemon=True)
+        self._reader.start()
+
+    def records(self) -> list[dict[str, object]]:
+        with self._changed:
+            return list(self._records)
+
+    def wait_for(self, count: int, timeout: float = TIMEOUT) -> bool:
+        """Wait until at least ``count`` frames have been reported."""
+
+        with self._changed:
+            return self._changed.wait_for(lambda: len(self._records) >= count, timeout)
+
+    def close(self) -> None:
+        """Ask it to finish (its standard input closes), and wait for it to exit."""
+
+        if self.process.stdin is not None and not self.process.stdin.closed:
+            self.process.stdin.close()
+
+        try:
+            self.process.wait(10)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            self.process.wait()
+
+        self._reader.join(5)
+
+    def _read(self) -> None:
+        assert self.process.stdout is not None
+
+        for line in self.process.stdout:
+            with self._changed:
+                self._records.append(json.loads(line))
+                self._changed.notify_all()
+
+
+@pytest.fixture
+def start_receiver(to_close: list[Closeable]) -> Callable[..., Receiver]:
+    """Start receiver processes: ``start_receiver(port, queue_size=4, delay=0.0)``. Each is closed at the end."""
+
+    def start(port: int = DATA_PORT, queue_size: int = 4, delay: float = 0.0) -> Receiver:
+        receiver = Receiver(port, queue_size, delay)
+        to_close.append(receiver)
+
+        return receiver
+
+    return start
 
 
 class Closeable(Protocol):

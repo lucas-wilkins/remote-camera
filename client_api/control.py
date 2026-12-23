@@ -7,11 +7,11 @@ import time
 from collections.abc import Callable
 from concurrent.futures import Future
 
-from .errors import CommandError, NotConnectedError, ProtocolError
+from .errors import CommandError, NotConnectedError, ProtocolError, ReplacedError
 from .events import ConnectionEvent, ConnectionState, ListenerError, Message, SocketName, Subscription
 from .messages import MessageClient
-from .protocol import (MAX_UINT32, ControlType, MessageStatus, Role, capture_payload, encode_control,
-                       exposure_payload, gain_payload)
+from .protocol import (GOODBYE, MAX_UINT32, ControlType, Goodbye, GoodbyeReason, MessageStatus, Role,
+                       capture_payload, encode_control, exposure_payload, gain_payload)
 from .transport import ConnectionConfig, Link, Stopped, new_client_id
 
 
@@ -41,6 +41,11 @@ class ControlClient:
 
     Commands are never queued or resent: they raise ``NotConnectedError`` when either
     socket is down, and fail with it if the connection drops before the reply arrives.
+
+    If another control client takes over the control port, the server says so, and this
+    client stops for good instead of reconnecting and taking the port back: both sockets
+    close (a CLOSED event whose reason names the new client), and every command from then
+    on, or still waiting for its reply, raises ``ReplacedError``.
     """
 
     def __init__(self, config: ConnectionConfig | None = None, *, client_id: int | None = None) -> None:
@@ -65,6 +70,9 @@ class ControlClient:
 
         # Link name -> the connection generation this client dropped on purpose.
         self._caused_by_us: dict[SocketName, int] = {}
+
+        # Set once another control client has replaced this one; empty until then.
+        self._replaced_reason = ""
 
     # --- listeners ---
 
@@ -107,17 +115,30 @@ class ControlClient:
     def connected(self) -> bool:
         return self._control.connected and self._messages.connected
 
+    @property
+    def replaced(self) -> bool:
+        """True once another control client has taken over the control port; this one has stopped."""
+
+        return bool(self._replaced_reason)
+
     def wait_connected(self, timeout: float | None = None) -> bool:
         """Wait until both sockets are connected. Returns False on timeout."""
 
         deadline = None if timeout is None else time.monotonic() + timeout
 
-        for link in self._links.values():
-            remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
-            if not link.wait_connected(remaining):
-                return False
+        # One socket may drop again while waiting for the other, so wait until both are up at once.
+        while True:
 
-        return self.connected
+            for link in self._links.values():
+                remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+                if not link.wait_connected(remaining):
+                    return False
+
+            if self.connected:
+                return True
+
+            if self._replaced_reason:
+                return False
 
     # --- commands ---
 
@@ -146,6 +167,9 @@ class ControlClient:
         return self._command(ControlType.CAPTURE, capture_payload(label), label)
 
     def _command(self, command: ControlType, payload: bytes, image_id: int | None = None) -> CommandHandle:
+
+        if self._replaced_reason:
+            raise ReplacedError(self._replaced_reason)
 
         if not self.connected:
             raise NotConnectedError("control client is not connected")
@@ -191,8 +215,16 @@ class ControlClient:
             self._pending.clear()
 
         for handle in pending:
-            if not handle.done():
-                handle.set_exception(NotConnectedError(f"no reply to request {handle.request_id}: {reason}"))
+
+            if handle.done():
+                continue
+
+            text = f"no reply to request {handle.request_id}: {reason}"
+
+            if self._replaced_reason:
+                handle.set_exception(ReplacedError(f"{text} ({self._replaced_reason})"))
+            else:
+                handle.set_exception(NotConnectedError(text))
 
     def _control_state(self, state: ConnectionState, reason: str) -> None:
         self._messages._dispatcher.post(ConnectionEvent("control", state, reason))
@@ -232,7 +264,10 @@ class ControlClient:
                     del self._caused_by_us[other_name]
 
     def _serve_control(self, sock: socket.socket, stop: threading.Event) -> None:
-        """The server sends nothing on the control socket; reading only detects it closing."""
+        """Reads the control socket, which only ever carries a Goodbye (protocol.md §3.5); otherwise
+        reading just detects it closing."""
+
+        received = b""
 
         while True:
 
@@ -246,4 +281,24 @@ class ControlClient:
             if not data:
                 raise ConnectionError("connection closed by the server")
 
-            raise ProtocolError("server sent unexpected data on the control socket")
+            received += data
+
+            if len(received) < GOODBYE.size:
+                continue
+
+            if len(received) > GOODBYE.size:
+                raise ProtocolError("server sent unexpected data on the control socket")
+
+            self._goodbye(Goodbye.unpack(received))
+
+            raise Stopped()
+
+    def _goodbye(self, goodbye: Goodbye) -> None:
+        """Runs on the control reader thread: stop both sockets for good."""
+
+        if goodbye.reason == GoodbyeReason.REPLACED:
+            self._replaced_reason = f"replaced by control client 0x{goodbye.by_client_id:016X}"
+
+        # The reason is set before either link stops, so the commands they fail see it.
+        self._messages._link.retire(self._replaced_reason)
+        self._control.retire(self._replaced_reason)

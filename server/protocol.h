@@ -25,6 +25,7 @@ namespace protocol
 constexpr uint32_t HELLO_MAGIC = 0x4D414352;   // "RCAM"
 constexpr uint32_t IMAGE_MAGIC = 0x474D4952;   // "RIMG"
 constexpr uint32_t ACK_MAGIC = 0x4B434152;     // "RACK"
+constexpr uint32_t GOODBYE_MAGIC = 0x45594252; // "RBYE"
 
 constexpr uint16_t VERSION = 1;
 
@@ -139,7 +140,21 @@ struct DataAck
     uint32_t magic;
 };
 
+// Sent on the control or data port to a client that is being replaced, just before its connection is closed (§3.5).
+struct Goodbye
+{
+    uint32_t magic;
+    uint8_t reason;
+    uint64_t by_client_id;
+};
+
 #pragma pack(pop)
+
+
+enum class GoodbyeReason : uint8_t
+{
+    Replaced = 1,   // a newer client, with a different client_id, completed its handshake
+};
 
 
 static_assert(sizeof(Hello) == 15);
@@ -147,6 +162,7 @@ static_assert(sizeof(ControlHeader) == 9);
 static_assert(sizeof(MessageHeader) == 34);
 static_assert(sizeof(ImageDataHeader) == 79);
 static_assert(sizeof(DataAck) == 4);
+static_assert(sizeof(Goodbye) == 13);
 
 
 // A struct's bytes, as sent.
@@ -171,6 +187,12 @@ T readStruct(std::string_view bytes)
 inline std::string encodeHello(Role role, uint64_t client_id)
 {
     return bytesOf(Hello{HELLO_MAGIC, VERSION, static_cast<uint8_t>(role), client_id});
+}
+
+
+inline std::string encodeGoodbye(GoodbyeReason reason, uint64_t by_client_id)
+{
+    return bytesOf(Goodbye{GOODBYE_MAGIC, static_cast<uint8_t>(reason), by_client_id});
 }
 
 

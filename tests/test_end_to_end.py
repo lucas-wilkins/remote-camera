@@ -10,15 +10,16 @@ connected; and the clients carry on after the server restarts.
 
 from __future__ import annotations
 
+import time
 from collections.abc import Callable
 
 import numpy as np
 import pytest
 
-from client_api import (CommandError, ControlClient, DataClient, Frame, Message, MessageEvent, MessageStatus,
-                        RemoteCamera)
+from client_api import (CLOSED, CommandError, ConnectionEvent, ControlClient, DataClient, Frame, Message,
+                        MessageEvent, MessageStatus, RemoteCamera, ReplacedError)
 from client_api.transport import ConnectionConfig
-from conftest import TIMEOUT, Collected, ServerProcess, eventually, status, wait_for_camera
+from conftest import TIMEOUT, Closeable, Collected, ServerProcess, eventually, status, wait_for_camera
 
 # Frames a new exposure or gain may take to come into effect: libcamera's exposureDelay and gainDelay for the
 # imx477 (protocol.md §6). Frames before then carry the old values, and it is up to the client to use them or not.
@@ -214,3 +215,56 @@ def test_clients_carry_on_after_the_server_restarts(server: ServerProcess, contr
 
     check_frame(frame, reply)
     assert isinstance(frame.to_array(), np.ndarray)
+
+
+def test_a_second_control_program_takes_over_and_the_first_stops(control: ControlClient, config: ConnectionConfig,
+                                                                   to_close: list[Closeable]) -> None:
+    closed: list[ConnectionEvent] = []
+    control.on_connection(lambda event: closed.append(event) if event.state == CLOSED else None)
+
+    second = ControlClient(config)
+    to_close.append(second)
+    second.start()
+    assert second.wait_connected(TIMEOUT), "the second control client didn't connect"
+
+    # The first is told who replaced it, and closes both of its sockets for good.
+    assert eventually(lambda: control.replaced), "the first control client was never told it was replaced"
+    assert eventually(lambda: {event.socket for event in closed} == {"control", "message"})
+
+    with pytest.raises(ReplacedError):
+        control.status()
+
+    # It doesn't come back: the second keeps the port, and its commands keep working.
+    time.sleep(3)
+
+    assert second.connected
+    assert not second.replaced
+    assert status(second)["camera"] == "available"
+
+
+def test_a_second_data_program_takes_over_and_the_first_stops(control: ControlClient,
+                                                                new_data_client: Callable[[], DataClient]) -> None:
+    first = new_data_client()
+    closed: list[ConnectionEvent] = []
+    first.on_connection(lambda event: closed.append(event) if event.state == CLOSED else None)
+
+    reply = capture(control, 1101)
+    assert first.wait_for_frame(timeout=TIMEOUT).frame_seq == reply.frame_seq
+
+    # A second data program connects: the first is told who replaced it, and stops for good.
+    second = new_data_client()
+    reason = f"replaced by data client 0x{second.client_id:016X}"
+
+    assert eventually(lambda: first.replaced), "the first data client was never told it was replaced"
+
+    with pytest.raises(ReplacedError, match=reason):
+        first.wait_for_frame(timeout=TIMEOUT)
+
+    assert [event.reason for event in closed] == [reason]
+
+    # It doesn't come back: the next frame goes to the second.
+    time.sleep(3)
+
+    later = capture(control, 1102)
+    assert second.wait_for_frame(timeout=TIMEOUT).frame_seq == later.frame_seq
+    assert second.connected and not second.replaced

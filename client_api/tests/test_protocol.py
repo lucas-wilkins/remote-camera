@@ -6,8 +6,8 @@ from collections.abc import Callable
 import pytest
 
 from client_api.errors import ProtocolError
-from client_api.protocol import (ACK_BYTES, CONTROL_HEADER, HELLO, IMAGE_HEADER, MESSAGE_HEADER, FrameStatus,
-                                 Hello, ImageHeader, MessageEvent, MessageHeader, MessageStatus, Role,
+from client_api.protocol import (ACK_BYTES, CONTROL_HEADER, GOODBYE, HELLO, IMAGE_HEADER, MESSAGE_HEADER, FrameStatus,
+                                 Goodbye, GoodbyeReason, Hello, ImageHeader, MessageEvent, MessageHeader, MessageStatus, Role,
                                  check_server_hello, encode_capture, encode_hello, encode_message,
                                  encode_set_exposure, encode_set_gain, encode_status, parse_status_text,
                                  truncate_utf8)
@@ -56,6 +56,7 @@ def test_struct_sizes() -> None:
     assert MESSAGE_HEADER.size == 34
     assert IMAGE_HEADER.size == 79
     assert len(ACK_BYTES) == 4
+    assert GOODBYE.size == 13
 
 
 # Test vectors, both ways.
@@ -111,6 +112,16 @@ def test_image_decode() -> None:
 
 def test_ack() -> None:
     assert ACK_BYTES == ACK
+
+
+def test_goodbye() -> None:
+    wire = h("52 42 59 45 01 ef cd ab 89 67 45 23 01")
+
+    assert Goodbye(GoodbyeReason.REPLACED, 0x0123456789ABCDEF).pack() == wire
+    assert Goodbye.unpack(wire) == Goodbye(GoodbyeReason.REPLACED, 0x0123456789ABCDEF)
+
+    with pytest.raises(ProtocolError):
+        Goodbye.unpack(h("52 42 59 45 09 ef cd ab 89 67 45 23 01"))
 
 
 # Checks on what is received.

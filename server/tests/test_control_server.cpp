@@ -342,13 +342,36 @@ TEST(control_server_second_client_replaces_first)
     first.send(status_command(1));
     CHECK_EQ(replies.next().client_id, uint64_t{1});
 
-    // The new client takes over once its handshake is complete, and the first is closed.
+    // The new client takes over once its handshake is complete. The first is told who replaced it,
+    // then closed.
     Client second;
     second.connect_as(server.getPort(), Role::Control, 2);
-    CHECK(first.wait_closed());
+    CHECK_EQ(first.read_until_closed(), protocol::encodeGoodbye(protocol::GoodbyeReason::Replaced, 2));
 
     second.send(status_command(1));
     CHECK_EQ(replies.next().client_id, uint64_t{2});
+}
+
+
+TEST(control_server_same_client_reconnecting_gets_no_goodbye)
+{
+    Replies replies;
+
+    ControlServer server(free_port());
+    replies.attach(server);
+    server.setStatusCallback([] { return std::string("ok"); });
+    server.start();
+
+    Client old_connection;
+    old_connection.connect_as(server.getPort(), Role::Control, 7);
+
+    // The same client_id again, as after a network blip: the old connection is closed without a Goodbye.
+    Client reconnected;
+    reconnected.connect_as(server.getPort(), Role::Control, 7);
+    CHECK_EQ(old_connection.read_until_closed(), std::string());
+
+    reconnected.send(status_command(1));
+    CHECK_EQ(replies.next().client_id, uint64_t{7});
 }
 
 

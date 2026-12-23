@@ -16,6 +16,15 @@ class NotConnectedError(RemoteCameraError, ConnectionError):
     """The socket a call needs is not connected, or it dropped before the call completed."""
 
 
+class ReplacedError(NotConnectedError):
+    """Another client took over the control or data port, so this one has stopped for good.
+
+    For a ControlClient, raised by commands after that, and by any command still waiting for its
+    reply. For a DataClient, raised by ``wait_for_frame`` once the frames already received have
+    been handed out.
+    """
+
+
 class ProtocolError(RemoteCameraError):
     """The server sent something that breaks the protocol (bad magic, version, role, value or length).
 

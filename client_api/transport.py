@@ -203,6 +203,9 @@ class Link:
 
         self._send_lock = threading.Lock()
 
+        # Why the link stopped, when it stopped itself (retire()); reported with CLOSED.
+        self._closed_reason = ""
+
     @property
     def generation(self) -> int:
         """Counts successful connections. During a DISCONNECTED callback it is still the
@@ -229,6 +232,14 @@ class Link:
         thread = self._thread
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout)
+
+    def retire(self, reason: str) -> None:
+        """Stop for good without waiting, from any thread: end the current connection and never
+        reconnect. ``reason`` goes with the CLOSED event."""
+
+        self._closed_reason = reason
+        self._stop.set()
+        self.drop()
 
     def drop(self, generation: int | None = None) -> bool:
         """End the current connection, if any (and only if it is ``generation``, when given).
@@ -334,4 +345,4 @@ class Link:
                 break
 
         self._connected.clear()
-        self._state(ConnectionState.CLOSED)
+        self._state(ConnectionState.CLOSED, self._closed_reason)
