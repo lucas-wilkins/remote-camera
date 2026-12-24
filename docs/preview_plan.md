@@ -1,159 +1,207 @@
 # Live preview: plan
 
-A plan for a live, low-resolution video preview from the camera, for focusing and framing, alongside the existing raw captures. Nothing here has been built. §9 lists the decisions that are yours before it starts.
+A plan for a live, low-resolution, compressed video preview from the camera, for seeing what it is doing (focus, framing, light). Nothing here has been built. §9 records the decisions made.
 
 ## 1. What is wanted
 
-- **A live view** at a higher frame rate than raw captures can give, at a lower resolution, in whatever format is easiest. It is for seeing what the camera is doing (focus, framing, light), not for measurement.
-- **Exposure and gain stay settable** from the control port, as now.
+- **A live view** at a higher frame rate than raw captures can give, at a fixed low resolution, compressed, with the same field of view as raw captures.
+- **Turned on and off by commands** on the control port. Raw captures may be refused while the preview runs.
+- **Exposure and gain stay settable,** as now. In preview mode the exposure is capped so the frame rate stays up, and the gain is raised to make up for it (§5.2).
+- **Frames taken before a settings change has reached the sensor are thrown away** by the server, in capture mode too (§5.3).
 - **Raw captures keep their minimal overhead.** The raw path (request pool, hold until acknowledged, single write from the mapped buffer) does not change.
-- **The preview may go to a different machine** from the raw data. A new port or new connections are fine.
+- **The preview may go to a different machine** from the raw data.
 
-## 2. Constraints this has to respect
+Not wanted: cropping, or anything clever for focusing.
+
+## 2. What the camera can do
+
+**The frame rate is capped by the sensor mode.** The imx477's modes:
+
+| Sensor mode | Field of view | Fastest |
+|---|---|---|
+| 4056×3040, full resolution (raw captures) | full | 10 fps |
+| 2028×1520, 2×2 binned | full | 40 fps |
+| 2028×1080, binned and cropped | 4056×2160 centre | 50 fps |
+| 1332×990, binned and cropped | 2664×1980 centre | 120 fps |
+
+**A faster preview needs a binned mode,** and the sensor can only run one mode at a time. So the preview is a separate camera configuration: the camera is stopped and reopened in the binned mode, and raw captures are refused until it is switched back.
+
+**A frame can't be shorter than its exposure,** in any mode. At 100 ms exposure the preview can't go above 10 fps, whatever the mode. Binning raises the cap set by the sensor's readout (10 fps → 40 fps), not the cap set by the exposure.
+
+**Binning on the imx477 doesn't make the image brighter.** libcamera's Pi support treats its binned modes as having the same sensitivity as full resolution (it does say otherwise for some other sensors, such as the imx708). So the same exposure and gain give the same brightness in both modes, and binning only lowers the noise. A short exposure for a fast preview needs more gain to look as bright, and that is what the preview does (§5.2). Step 1 confirms this on the Pi.
+
+**A new exposure or gain takes a couple of frames to reach the sensor.** Frames taken in between still have the old settings; their headers report what was actually used. Today the client has to skip them itself; the end-to-end tests take up to 2 extra frames for this. This plan moves that into the server (§5.3).
+
+## 3. Constraints this has to respect
 
 From [server_design.md](server_design.md):
 
 | Principle | What it means for the preview |
 |---|---|
-| 1. Captured data is never lost | Applies to raw frames only. Preview frames are disposable: a slow preview client gets fewer frames, never a backlog, and never delays a raw frame. |
-| 2. Raw data, manual exposure on each capture | Raw stays `StreamRole::Raw`, AE off. Preview requests carry the same exposure and gain, so the preview shows what a capture would get, and the sensor doesn't flip between settings. |
-| 3. The client decides when frames are taken | Still true for raw frames. The preview is a separate, small stream, and runs only while someone is watching it (§5.5). |
-| 4. Thin server | The server passes the ISP's output on as it comes; colour conversion and display happen on the client. |
-| 5, 6. Data and control separate; one data client | The preview gets its own port, separate from the data port, and may have several viewers, like the message port. |
-| 8. No network I/O on libcamera's thread | The completion callback only copies the small preview frame and requeues its request; a preview thread does the sending. |
-| 10. No copies of large frames | Raw frames are still sent from the mapped buffer. A preview frame is small (§5.4), so it is copied once, which frees its camera buffer at once. |
-| 13. Few dependencies | The default format needs nothing new. JPEG would add libjpeg (§5.4, decision 1). |
-| 14. Crashing is not an option | A preview client can come and go, or stall, at any time without affecting anything else. |
+| 1. Captured data is never lost | Applies to raw frames. Switching to the preview is refused while any raw frame is still held, so no raw frame is ever lost by switching (§5.4). Preview frames are disposable. |
+| 2. Raw data, manual exposure on each capture | Raw captures are unchanged, except that a capture after a settings change waits for the change to reach the sensor (§5.3). Preview requests carry AE off, with the exposure capped and the gain raised to match (§5.2). |
+| 3. The client decides when frames are taken | The preview runs only between `PREVIEW_START` and `PREVIEW_STOP`. |
+| 5, 6. Data and control separate; one data client | The preview gets its own port, and may have several viewers, like the message port. |
+| 8. No network I/O on libcamera's thread | The completion callback only hands the buffer to the preview thread; encoding and sending happen there. |
+| 10. No copies of large frames | The encoder reads the mapped preview buffer directly; only the small JPEG is kept. |
+| 13. Few dependencies | JPEG adds libjpeg-turbo to the server (§5.5). Decoding in `client_api` uses OpenCV, which you use anyway, and only when asked for (§5.8). |
+| 14. Crashing is not an option | Viewers can come and go, or stall, at any time without affecting anything else. A failed switch leaves the server running, as a lost camera does now. |
 
-From the buffer rules agreed earlier: buffers and requests are created when the camera opens and kept until it closes. The preview adds a second set, made at the same time.
+**Buffers:** each switch closes the camera and opens it again in the other mode, so each switch frees the old buffers and makes new ones. Within a mode, buffers are still made once, at open, and never per frame or per capture. The switch uses the same close and open path that the camera is already reopened with after a loss, which the Pi checks already cycle without leaks.
 
-## 3. What the camera can do
+## 4. Options considered
 
-**A second stream from the ISP.** On the Pi, a camera configuration can have a raw stream and a processed stream together: the processed one comes from the ISP, at a smaller size, in YUV or RGB. This is how `rpicam-hello` runs; its log on the Pi shows `(0) 2028x1520-YUV420 (1) 2028x1520-SBGGR12_CSI2P/RAW`. A request can carry a buffer for either stream or both. In a request without a raw buffer, the pipeline uses buffers of its own for the raw image.
+| | How | Against |
+|---|---|---|
+| **A. A second ISP stream beside full-resolution raw** | Both streams configured at once; no switching. | About 10 fps at most, since the sensor stays at full resolution. Ruled out by the frame rate wanted. |
+| **B. A preview mode that switches the sensor mode** (this plan) | `PREVIEW_START` reopens the camera binned, with only a small processed stream; `PREVIEW_STOP` reopens it for raw captures. | Buffers remade at each switch; captures refused while previewing; a switch takes about a second. |
+| **C. Preview made from raw frames** | Capture raw continuously and shrink. | 18 MB per frame, no faster than A. |
+| **D. A separate program** (`rpicam-vid`) | Run it alongside. | Only one program can hold the camera. |
 
-**The frame-rate ceiling is set by the sensor mode,** and the sensor mode is set by the raw stream's size. The imx477's modes:
+## 5. Design
 
-| Sensor mode | Fastest |
-|---|---|
-| 4056×3040, full resolution (used for raw captures today) | 10 fps |
-| 2028×1520, 2×2 binned | 40 fps |
-| 2028×1080, binned and cropped | 50 fps |
-| 1332×990, binned and cropped | 120 fps |
+### 5.1 Two camera modes
 
-While the raw stream is full resolution, the preview is limited to **about 10 fps**, and less with exposures over 100 ms, since a frame can't be shorter than its exposure. Going faster means switching the sensor to a binned mode, which needs the camera stopped, reconfigured and its buffers reallocated (§4, option B).
+- **Capture mode:** exactly as today: full-resolution raw stream, raw pool, `PendingFrames`, warm-up.
+- **Preview mode:** a single `StreamRole::Viewfinder` stream, `YUV420`, at a fixed **640×480**. The sensor mode is chosen with the configuration's `sensorConfig`: binned 2028×1520, the fastest mode with the full field of view (decision 1). 640×480 has the sensor's 4:3 shape, so the ISP scales the whole image down without cropping it, and the preview shows exactly what a capture would. The pool is however many buffers libcamera allocates for the stream, as with the raw stream; the server doesn't choose the number. One request each, each mapped once. It never touches `PendingFrames`. The design works with any number from 1 up; step 2 reports how many the Pi gives.
+- **The server starts in capture mode,** as now. If the camera is lost in either mode, it is reopened in the mode it was in.
+- **The simulated camera** gets a preview mode too: a moving test pattern at 640×480, with the exposure and gain in its metadata, so everything can be tested on the PC.
 
-## 4. Options
+### 5.2 Exposure and gain
 
-| | How | For | Against |
-|---|---|---|---|
-| **A. A second ISP stream, always configured** (recommended) | The camera opens with a raw stream (full resolution, as now) and a small YUV stream. Preview requests carry only a YUV buffer; capture requests carry only a raw buffer, exactly as now. | No reconfiguration, ever. Buffers made once, at open. Raw path unchanged. Exposure and gain behave as now. Captures can be taken while previewing. | About 10 fps at most. Some extra camera memory (§6). |
-| **B. A "focus mode" that switches the sensor mode** | A command stops the camera, reconfigures it in a binned mode with a fast preview, and back again afterwards. | 40 fps or more. | Every switch stops the camera and reallocates every buffer, which the buffer rules avoid; held raw frames must be delivered first, as when the camera is lost; raw captures are refused, or come out binned, while in focus mode; a switch takes up to a second. |
-| **C. Preview made from raw frames** | Capture raw frames continuously and shrink them. | Nothing new in the camera. | 18 MB per frame through the Pi; no faster than option A; breaks principle 3. |
-| **D. A separate program** (`rpicam-vid` and similar) | Run it alongside. | No code. | Only one program can hold the camera. |
+`SET_EXPOSURE` and `SET_GAIN` work in both modes and set the same two values. Capture mode uses them as they are. Preview mode uses them to work out its own:
 
-**Recommendation: A**, built so that B could be added later as a separate mode if 10 fps turns out not to be enough. The rest of this plan is option A.
+- **Preview exposure:** the set exposure, capped at the preview's frame period, 25 ms at 40 fps.
+- **Preview gain:** the set gain, multiplied by however much the exposure was cut. 100 ms at gain 2 becomes 25 ms at gain 8, so the preview is as bright as a capture would be, at 40 fps. It is noisier, and shows less motion blur than the capture would.
+- **The imx477's analogue gain tops out at about 22.** If making up for the cut would need more, the preview uses the maximum and comes out darker. The header always reports the exposure and gain actually used, so the client can tell.
 
-## 5. Design (option A)
+Every preview request carries AE off and these values. Nothing is adjusted automatically from the image: the gain follows only from the settings you give.
 
-### 5.1 Camera
+### 5.3 Settling after a settings change
 
-- **Configuration:** `generateConfiguration({StreamRole::Raw, StreamRole::Viewfinder})`. The raw stream stays at the sensor's full size. The viewfinder stream is set to `YUV420` at the preview size (default 640×480, a startup option). If validation adjusts the raw stream, opening fails, as it would today.
-- **Two pools, made at open, freed at close:**
-  - the raw pool, exactly as now (one request per raw buffer, `PendingFrames`, hold until acknowledged);
-  - a preview pool: 3 YUV buffers, one request each, each mapped once. It never touches `PendingFrames`.
-- **Preview requests are queued only while at least one preview client is connected** (§5.5). At most 2 are queued at a time, so a capture queued behind them waits at most 2 frames (about 200 ms at 10 fps).
-- **Every request, raw or preview, carries AE off and the current exposure and gain** (principle 2). A raw frame's header still reports what the camera actually used. The 2-frame settling rule is unchanged.
-- **Completion:** the callback sees which pool the request belongs to. A raw request goes on exactly as now. A preview request is copied into the newest-frame slot (§5.2), reused and queued again straight away, if anyone is still watching.
-- **Warm-up, losing the camera and reopening** apply to both pools together. Warm-up uses raw requests, as now. Preview requests are cancelled with the rest, and no preview is sent while there's no camera.
-- **The simulated camera** gets a viewfinder stream too: a moving test pattern at the preview size, with the exposure and gain in its metadata. Everything above can then be tested on the PC.
+This applies in both modes, and is a change to capture mode as it works today.
 
-### 5.2 Server
+- **The server remembers the settings the camera was last given.** After `SET_EXPOSURE` or `SET_GAIN`, if either value now differs from those, the next frames are known to be wrong.
+- **Settling starts as soon as possible,** without waiting for a capture: the server queues 2 throwaway frames with the new settings. Throwaway frames are never sent and never counted as captures. The settings command's reply comes straight away, as now.
 
-- **A new `PreviewServer` on port 10004** (role 3), derived from `TCPServer` like `MessageServer`. Several viewers at once (up to 4), the same handshake, keepalive and newest-connection-closes-oldest rule.
-- **Newest frame wins.** There is one slot holding the newest preview frame. Each viewer has its own "last frame sent" counter, and its sending thread sends whatever is newest when its socket can take it. A slow viewer skips frames; a stalled one is dropped after `SEND_TIMEOUT`, like a stalled message client. Nothing queues up.
-- **Separate from the raw path:** its own thread and its own buffers. The data port's thread never waits for it.
-- **`STATUS`** gets a line: `preview: 2 viewers, 640x480 YUV420, 9.8 fps`.
+**Proposal for the buffer pool.** The aim is to settle as soon as possible without changing what a refusal means: a capture is refused only when the network hasn't freed enough buffers.
 
-### 5.3 Protocol additions (protocol.md, version stays 1)
+- **A fourth buffer state, *settling*,** beside free, capturing and held (ready or in flight). A settling buffer is a free buffer lent to a throwaway frame. It never leaves the server, and goes back to free as soon as its frame completes, within a frame period or two.
+- **Settling uses free buffers only, and needs just one.** The number of raw buffers is fixed by libcamera (2 on the Pi today), and settling never asks for more. With one free buffer, it is used twice in a row; if more happen to be free, the 2 throwaway frames can go together. If none is free (every buffer held for delivery), settling waits for the first buffer to be freed, and runs on it before anything else does. Another settings change while settling restarts the count of 2.
+- **The refusal rule counts captures, not settling:** a capture is refused only when every buffer is capturing or held. A settling buffer counts as available, since it will be free within a frame period or two. Settling can therefore never cause a refusal, and a refusal still means network pressure, as now.
+- **A capture accepted onto a settling buffer waits in a small queue of accepted captures not yet bound to a buffer** (the stand-in). It holds at most one entry per settling buffer, so never more entries than libcamera's fixed number of buffers; it holds no image data, only the details below. Each entry is the capture's `image_id`, `frame_seq` and settings. As soon as the last throwaway frame has been queued, the entry is bound to the next buffer that comes back and queued to the camera. Its wait is bounded by the throwaway frames, never by the network.
+- **Captures with a free buffer go behind the throwaway frames too.** The camera completes requests in order, so a capture queued after the last throwaway request comes out after it, with the new settings, and needs no extra wait.
+- **Unchanged:** a capture is accepted, given its `frame_seq` and replied to straight away, as now; captures are taken in the order their commands arrived; each capture takes the settings in force when its `CAPTURE` arrived.
 
-- `Role` 3, `PREVIEW`, default port 10004.
-- After the handshake the server sends frames; the client sends nothing (anything sent is a protocol error, as on the message port).
+- **Setting a value to what it already is** changes nothing, and nothing is thrown away.
+- **After the camera opens,** in either mode, its warm-up frames already carry the settings, so they count towards the 2.
+- **In preview mode,** a settings change shows up 2 frames later on its own; preview frames are disposable, so nothing is thrown away there. Stopping the preview reopens the camera in capture mode, and its warm-up settles the capture settings.
+- **The frame header still reports the exposure and gain actually used,** so a client can still check.
+- **protocol.md and the end-to-end tests change with it:** captures then come out with the settings asked for, and the tests no longer need to skip frames.
+
+### 5.4 Commands
+
+New control commands (protocol version stays 1; old command numbers unchanged):
+
+- **`PREVIEW_START`**
+  - Refused if any raw frame is still held (captured, not yet acknowledged), with "Preview refused: N raw frames not yet delivered". Nothing is lost, and the client can retry once they arrive (decision 3).
+  - Otherwise: the camera is closed, opened in preview mode and started streaming. The reply comes once it is running, or is an error saying why it failed. A failure leaves the server in "no camera" and retrying, as a lost camera does now, in capture mode.
+  - Already previewing: OK, nothing changes.
+- **`PREVIEW_STOP`:** the camera is closed and reopened in capture mode, with the usual warm-up. Already in capture mode: OK, nothing changes.
+- **`CAPTURE` while previewing:** refused, "Capture refused: preview running".
+- **Messages:** "Preview started" and "Preview stopped" are pushed on the message port, as camera news is now, so every listener knows which mode the camera is in.
+- **`STATUS`** gets a line: `mode: preview, 640x480 JPEG, 38.2 fps, 2 viewers`, or `mode: capture`.
+
+### 5.5 Encoding
+
+- **JPEG, with libjpeg-turbo** (`libturbojpeg0-dev` on Raspberry Pi OS). It's in software, about 2–3 ms per 640×480 frame on a Pi 4 core, so 40 fps uses well under one core. It encodes YUV420 directly, with no colour conversion first.
+- **The Pi 4's hardware encoder** could do MJPEG or H.264 instead, through V4L2. That's more code, a second set of buffers, and the Pi 5 has none, so it isn't worth it at this size.
+- **About 40 KB per frame,** so about 1.6 MB/s at 40 fps, which is fine over Wi-Fi.
+
+### 5.6 Preview server
+
+- **A new `PreviewServer` on port 10004** (role 3), derived from `TCPServer` like `MessageServer`. Up to 4 viewers at once, with the same handshake, keepalive and newest-connection-closes-oldest rule.
+- **Newest frame wins, end to end:**
+  - When a preview request completes, the callback hands it to the preview thread.
+  - The preview thread encodes the newest completed buffer, then queues its request again. Any older completed buffer is queued again without being encoded.
+  - The JPEG goes into a single "newest frame" slot. Each viewer has its own sending thread, which sends whatever is newest whenever its socket can take it. A slow viewer skips frames; a stalled one is dropped after `SEND_TIMEOUT`, like a stalled message client.
+- **Viewers can stay connected across switches.** In capture mode they just receive nothing.
+- **Separate from the raw path:** its own threads and buffers. The data port never waits for it.
+
+### 5.7 Protocol additions (protocol.md)
+
+- `Role` 3, `PREVIEW`, default port 10004. After the handshake the server sends frames; the client sends nothing (anything sent is a protocol error, as on the message port).
+- New command types `PREVIEW_START` and `PREVIEW_STOP`, with no payload.
 - Each frame is a `PreviewHeader` followed by its bytes:
 
 | Field | Type | |
 |---|---|---|
 | `magic` | `uint32` | `"RPVW"` |
-| `preview_seq` | `uint64` | counts preview frames since the camera opened; gaps show skipped frames |
+| `preview_seq` | `uint64` | counts preview frames since the server started; gaps show skipped frames |
 | `timestamp` | `int64` | ns since the Unix epoch |
 | `exposure` | `int32` | µs actually used |
 | `analogue_gain` | `float` | actually used |
 | `width`, `height` | `uint32` | |
-| `stride` | `uint32` | bytes per line of the Y plane |
-| `pixel_format` | `uint32` | DRM fourcc: `YU12` for YUV420 (or `JPEG`, decision 1) |
+| `pixel_format` | `uint32` | DRM fourcc `JPEG` |
 | `length` | `uint32` | bytes that follow |
 
-Preview frames have no `image_id`: they aren't captures, and the server has no opinion on image IDs (the agreed rule).
+Preview frames have no `image_id`: they aren't captures, and the server has no opinion on image IDs.
 
-### 5.4 Format and network load
+### 5.8 Client side
 
-The ISP hands over YUV420. Sending it unchanged is the easiest, and needs nothing new on the Pi or in `client_api` (numpy converts it to RGB). The cost is bandwidth:
-
-| Preview | Bytes per frame | At 10 fps |
-|---|---|---|
-| YUV420, 640×480 | 460 KB | 4.6 MB/s (37 Mbit/s) |
-| YUV420, 1014×760 | 1.2 MB | 12 MB/s (92 Mbit/s) |
-| Grey only (Y plane), 640×480 | 307 KB | 3.1 MB/s |
-| JPEG, 640×480 | about 40 KB | 0.4 MB/s |
-
-On wired Ethernet the uncompressed preview is fine. Over Wi-Fi it competes with raw transfers, which share the Pi's network link even when they go to another machine. JPEG would cut the load by about ten times, but adds libjpeg to the server (principle 13). This plan starts with YUV420 and keeps `pixel_format` in the header so JPEG can be added later without changing the protocol.
-
-**For focusing, a crop beats more pixels.** libcamera's `ScalerCrop` control crops the ISP's outputs without affecting the raw stream. A later command could show a small region at full sensor resolution in the same 640×480, which shows focus far better than a larger whole-frame preview, at no extra bandwidth.
-
-### 5.5 Turning it on and off
-
-The preview runs while at least one preview client is connected, and stops when the last one goes. There are no new control commands, and the camera does no extra work when nobody is watching. A startup option, `--preview off`, removes the stream from the configuration entirely, for setups that never use it. (Decision 3 is whether to add explicit commands instead.)
-
-### 5.6 Client side
-
-- **`client_api/preview.py`:** `PreviewClient(config)` with `on_preview(listener)` and `wait_for_preview()`. It reconnects like the other clients and never acknowledges. Its queue holds only the newest frame, so a slow listener skips frames rather than delaying them. `PreviewFrame` holds the header fields and bytes, with `to_rgb()` and `to_grey()` (numpy).
-- **`client_api/qt.py`:** `PreviewSignals`, which relays newest-frame-wins and never makes the API wait for the GUI (unlike `DataSignals`).
-- **`gui/preview_window.py`:** the live view, with the frame rate and the exposure and gain in use. It can run on its own (`python -m gui.preview_window --host …`) on any machine. The control window gets a "Preview" button that opens it.
+- **`client_api/preview.py`:** `PreviewClient(config)` with `on_preview(listener)` and `wait_for_preview()`. It reconnects like the other clients and never acknowledges. Its queue holds only the newest frame. `PreviewFrame` holds the header fields and the JPEG bytes, and `to_bgr()` / `to_rgb()` decode them to numpy arrays with OpenCV (`cv2.imdecode`; decision 4). OpenCV is imported only when one of those is called, so programs that never decode don't need it; without it they raise an error saying OpenCV is needed. OpenCV's Python package needs only numpy, not Pillow.
+- **`ControlClient`:** `preview_start()` and `preview_stop()`; `RemoteCamera` passes them on.
+- **`client_api/qt.py`:** `PreviewSignals`, relaying newest-frame-wins, never making the API wait for the GUI (unlike `DataSignals`).
+- **`gui/preview_window.py`:** the live view, decoded with Qt's own JPEG support, showing the frame rate and the exposure and gain in use. It runs on its own (`python -m gui.preview_window --host …`) on any machine. The control window gets Start preview and Stop preview buttons.
 
 ## 6. Effect on what exists today
 
-- **Capture latency:** with the preview running, a capture waits behind at most 2 queued preview requests (about 200 ms at 10 fps). With no viewer, nothing changes.
-- **Camera memory (CMA):** 3 preview buffers (about 1.4 MB at 640×480), plus the raw buffers the pipeline keeps for requests without one (each 18.5 MB; how many is set in the Pi's pipeline configuration file). Step 1 measures this. If the default 256 MB of CMA turns out to be tight, the Pi's `dtoverlay` setting can raise it.
-- **CPU:** the ISP does the scaling. The server copies 460 KB per preview frame and writes it to each viewer: a few percent of one core at 10 fps.
-- **Network:** §5.4. The preview is the first thing that runs continuously, so it's the part to watch on Wi-Fi.
-- **The raw path:** unchanged, apart from the request completion callback choosing between the two pools.
+- **Raw path:** unchanged in capture mode, apart from settling: a capture sent within 2 frame periods of a settings change waits for the throwaway frames (at most 0.2 s at full resolution, more with long exposures). Refusals still mean only that the network hasn't freed enough buffers. The other new things it sees are "Capture refused: preview running" and the switch refusing while raw frames are held.
+- **Switching:** about a second each way, including the warm-up on the way back.
+- **Camera memory (CMA):** less in preview mode than in capture mode: the small preview buffers libcamera allocates, plus the binned raw buffers the pipeline keeps for itself. The capture-mode raw buffers are freed while previewing. Step 1 measures both.
+- **CPU:** JPEG encoding, well under one core at 40 fps.
+- **Network:** about 1.6 MB/s per viewer at 40 fps.
 
 ## 7. Testing
 
-- **Unit tests (PC):** `PreviewServer`'s newest-frame-wins slot (a slow viewer skips, a stalled viewer is dropped, others carry on); the handshake for role 3; the preview pool never touching `PendingFrames`.
-- **Simulated camera (PC):** preview frames flow while a viewer is connected and stop when it goes; captures during the preview arrive whole and in order; a stalled viewer never delays a raw frame; settings changes show in preview metadata.
-- **End-to-end (PC and Pi):** `PreviewClient` against the server; captures with the preview running lose nothing (the loss test with a viewer attached).
+- **Unit tests (PC):** `PreviewServer`'s newest-frame slot (a slow viewer skips, a stalled viewer is dropped, others carry on); the handshake for role 3; the new commands' encoding.
+- **Simulated camera (PC):**
+  - start and stop switch modes and push their messages;
+  - captures are refused while previewing;
+  - `PREVIEW_START` is refused while raw frames are held, and works once they are delivered;
+  - settings changes show in preview metadata, with the exposure capped and the gain raised to match;
+  - in capture mode, a capture straight after a settings change has the new settings, and one after setting the same value again takes no extra time;
+  - a capture sent while settling occupies the only free buffer is accepted, not refused, and arrives with the new settings;
+  - with every buffer held, a settings change waits; the first freed buffer settles before the next capture uses it;
+  - captures are still refused when every buffer is capturing or held, and only then;
+  - repeated switching leaks nothing;
+  - captures after stopping arrive whole and in order.
+- **End-to-end (PC and Pi):** `PreviewClient` and the commands against the server; the loss test with preview switches mixed in.
 - **Pi checks, new group `preview`:**
-  1. the camera opens with both streams; the measured CMA use and the buffer counts are printed;
-  2. the preview runs at its expected rate (about 10 fps) at a short exposure, and slows as the exposure lengthens;
-  3. a capture taken during the preview arrives whole, with the exposure and gain asked for;
-  4. a viewer that stops reading is dropped, and raw captures carry on unaffected.
+  1. switching both ways 10 times works, and every buffer comes back (like the camera group's open/close check);
+  2. the preview runs near 40 fps at both a short exposure and 100 ms, with the gain raised at 100 ms;
+  3. the brightness matches between preview and capture at the same settings (confirms §2 and §5.2);
+  4. every capture taken straight after a settings change has the new exposure and gain;
+  5. a viewer that stops reading is dropped, and the others carry on.
 
 ## 8. Steps
 
-Each step builds and passes all existing tests before the next starts. Stage-style handoff notes go in execution.md, as before. The code itself names no steps, as with stage 11.
+Each step builds and passes all existing tests before the next starts. Handoff notes go in execution.md, as before; the code names no steps.
 
-1. **Prove it on the Pi:** a small program, like `camera_cycle_check`, that opens the camera with raw and viewfinder streams and runs preview-only requests, then raw-only requests between them. It reports the frame rate, the metadata and the camera memory used. If the pipeline refuses or misbehaves, the plan is revised here, before anything else is built.
-2. **Protocol:** add §5.3 to protocol.md, with test vectors.
-3. **Camera backend:** the second stream and the preview pool in `CameraBackend`, `libcamera_backend.cpp` and the simulated camera.
-4. **`PreviewServer`,** with unit tests.
-5. **Wiring in `Main`:** the preview runs while viewers are connected, controls go on every request, the `STATUS` line and the startup options. Plus `server_sim` tests and the Pi-check group.
-6. **`client_api`:** `PreviewClient`, `PreviewFrame` and `PreviewSignals`, tested against the fake server (which gets a preview port).
-7. **GUI:** the preview window and the control window's button, plus end-to-end tests.
+1. **Settling (§5.3),** on its own, since it changes capture mode and doesn't depend on the preview: the settling state and the queue of waiting captures in `PendingFrames`, with unit tests; `Main`, the simulated camera's settings delay, protocol.md, the end-to-end tests (dropping their extra frames) and a Pi check.
+2. **Prove the preview on the Pi:** a small program, like `camera_cycle_check`, that switches between the two configurations, runs preview requests in the binned mode and encodes them with libjpeg-turbo. It reports the frame rate at several exposures, the brightness in each mode with the gain making up for the capped exposure, the switch time and the camera memory used. If the pipeline refuses or misbehaves, the plan is revised here.
+3. **Protocol:** §5.4 and §5.7 into protocol.md, with test vectors.
+4. **Camera backend:** the preview mode in `CameraBackend`, `libcamera_backend.cpp` and the simulated camera; libjpeg-turbo in CMake.
+5. **`PreviewServer`,** with unit tests.
+6. **Wiring in `Main`:** the commands, the refusals, the messages, the `STATUS` line. Plus `server_sim` tests and the Pi-check group.
+7. **`client_api`:** `PreviewClient`, `PreviewFrame`, the control methods and `PreviewSignals`, tested against the fake server.
+8. **GUI:** the preview window and the control window's buttons, plus end-to-end tests.
 
-## 9. Decisions for you
+## 9. Decisions made
 
-1. **Format:** uncompressed YUV420, with nothing new to install (recommended to start), or JPEG, with libjpeg added to the server, about ten times less network load.
-2. **Frame rate:** is about 10 fps (option A) enough for focusing, or is the focus mode of option B needed, with its cost (camera stopped and buffers reallocated at each switch, raw captures refused while in it)?
-3. **On and off:** preview whenever a viewer is connected (recommended), or explicit `PREVIEW_START` / `PREVIEW_STOP` commands on the control port.
-4. **Size:** fixed by a startup option (recommended), or changeable by a command. A command would need the camera reconfigured, so it has option B's costs.
-5. **Crop for focusing (§5.4):** include a `SET_PREVIEW_CROP` command in this work, or leave it for later.
+1. **Preview sensor mode:** binned 2028×1520, with the same field of view as raw captures, at up to 40 fps.
+2. **Exposure and gain:** the same settings as captures. In preview mode the exposure is capped at the frame period and the gain raised to make up for it.
+3. **`PREVIEW_START` while raw frames are held:** refused until they are delivered.
+4. **Decoding JPEG in `client_api`:** with OpenCV, imported only when decoding is asked for.
+5. **Settling after a settings change:** the server throws away 2 frames when exposure or gain has changed, in capture mode too. This replaces the earlier rule that skipping them was the client's choice.
+6. **When to settle:** as soon as possible after the settings change, using free buffers only, with captures that arrive meanwhile accepted and waiting at most for the throwaway frames (§5.3, proposal).
