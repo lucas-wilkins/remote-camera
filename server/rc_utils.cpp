@@ -8,11 +8,16 @@
 #include <iostream>
 #include <span>
 #include <string>
+#include <cerrno>
+#include <cstring>
+#include <format>
+#include <sys/socket.h>
 #include <unistd.h>
 #include <stdexcept>
 
 /*
- * Helper function for writing strings over TCP
+ * Helper functions for writing over TCP. They use send() with MSG_NOSIGNAL, so writing to a
+ * connection the client has closed throws an error instead of raising SIGPIPE.
  */
 void write_all(int sock_fd, const std::string& msg)
 {
@@ -20,14 +25,15 @@ void write_all(int sock_fd, const std::string& msg)
 
     while (total_sent < msg.size())
     {
-        ssize_t n = write(
+        ssize_t n = send(
             sock_fd,
             msg.data() + total_sent,
-            msg.size() - total_sent);
+            msg.size() - total_sent,
+            MSG_NOSIGNAL);
 
         if (n < 0)
         {
-            throw std::runtime_error("write failed");
+            throw std::runtime_error(std::format("write failed: {}", std::strerror(errno)));
         }
 
         total_sent += static_cast<size_t>(n);
@@ -42,13 +48,14 @@ void write_all_bytes(int sock_fd, std::span<const std::byte> data)
     {
         // auto start = std::chrono::steady_clock::now();
 
-        ssize_t n = write(
+        ssize_t n = send(
             sock_fd,
             data.data() + total_sent,
-            data.size() - total_sent);
+            data.size() - total_sent,
+            MSG_NOSIGNAL);
 
         if (n < 0)
-            throw std::runtime_error("write failed");
+            throw std::runtime_error(std::format("write failed: {}", std::strerror(errno)));
 
         // auto elapsed =
         //     std::chrono::duration_cast<std::chrono::milliseconds>(

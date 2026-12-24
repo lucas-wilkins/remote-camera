@@ -1,0 +1,92 @@
+//
+// A simulated camera, for running the whole server on the PC (server_sim).
+//
+// Each queued buffer is filled after its exposure time with a known pattern: the frame's image_id as
+// 8 little-endian bytes, then byte i of the frame holds (i & 0xff). It can be told to fail in the ways
+// a real camera does, so the server's handling of them can be tested.
+//
+
+#ifndef SIM_BACKEND_H
+#define SIM_BACKEND_H
+
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <mutex>
+#include <span>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "camera_backend.h"
+
+
+// The simulated stream: 8-bit Bayer (DRM "RGGB", linear), SIM_STRIDE bytes per row, no padding.
+constexpr uint32_t SIM_STRIDE = 1024;
+
+
+struct SimOptions
+{
+    size_t buffers = 2;
+    size_t frameBytes = 1024 * 1024;   // rows of SIM_STRIDE bytes; the last may be short
+
+    int failOpens = 0;            // the first N opens fail
+    int startupFrames = 3;        // after each open, the first N frames are startup frames
+    int failEvery = 0;            // every Nth frame (counted from 1, after startup) has an error; 0 for none
+    int disconnectAfter = 0;      // the camera disconnects after N frames in total; 0 for never. As with
+                                  // libcamera, buffers still queued then never come back
+};
+
+
+class SimBackend : public CameraBackend
+{
+public:
+
+    explicit SimBackend(SimOptions options);
+    ~SimBackend() override;
+
+    std::string open() override;
+    void stop() override;
+    void close() override;
+
+    std::string queue(int buffer, const FrameSettings& settings) override;
+
+    size_t bufferCount() const override;
+    const std::vector<std::span<const std::byte>>& planes(int buffer) const override;
+
+    StreamFormat format() const override;
+    std::string description() const override;
+
+private:
+
+    struct Queued
+    {
+        int buffer;
+        FrameSettings settings;
+    };
+
+    void run();
+    void fill(int buffer, uint64_t image_id);
+
+    SimOptions options_;
+
+    int opens_ = 0;
+    int framesSinceOpen_ = 0;
+    int framesTotal_ = 0;
+
+    std::vector<std::vector<std::byte>> memory_;
+    std::vector<std::vector<std::span<const std::byte>>> planes_;
+
+    // Shared with the camera thread.
+    std::mutex mutex_;
+    std::condition_variable changed_;
+    std::deque<Queued> queue_;
+    bool running_ = false;
+    bool disconnected_ = false;
+
+    std::thread thread_;
+};
+
+
+#endif //SIM_BACKEND_H
