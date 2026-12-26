@@ -49,7 +49,7 @@ class Stopped(Exception):
 
 
 def set_keepalive(sock: socket.socket, idle: int = 5, interval: int = 2, count: int = 3) -> None:
-    """TCP keepalive as protocol.md §7 asks: a dead peer is noticed after about 11 s."""
+    """TCP keepalive as protocol.md §8 asks: a dead peer is noticed after about 11 s."""
 
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
 

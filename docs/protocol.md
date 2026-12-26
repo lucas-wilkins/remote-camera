@@ -1,21 +1,22 @@
 # Wire Protocol, Version 1
 
-This is the byte-exact specification of the protocol between the remote-camera server and its clients. The server and the `client_api` package are both built from this document. Where it differs from [improvements.md](improvements.md) §3.4, this document wins; the differences are listed in §10.
+This is the byte-exact specification of the protocol between the remote-camera server and its clients. The server and the `client_api` package are both built from this document. Where it differs from [improvements.md](improvements.md) §3.4, this document wins; the differences are listed in §11.
 
 ## 1. General rules
 
-- **Three TCP ports, each one-directional for its main traffic:**
+- **Four TCP ports, each one-directional for its main traffic:**
 
   | Port | Default | Role value | Main direction | What the client sends after `Hello` |
   |---|---|---|---|---|
   | control | 10001 | 0 | client → server | control frames |
   | message | 10002 | 1 | server → client | nothing |
   | data | 10003 | 2 | server → client | `DataAck` only |
+| preview | 10004 | 3 | server → client | nothing |
 
 - **Byte order:** every integer and float is **little-endian**. Floats are IEEE 754 binary32.
 - **Packing:** every struct is packed, with no padding. C++ uses `#pragma pack(push, 1)`; Python uses `struct` format strings that start with `<`, which also means no padding.
 - **Text** is UTF-8, with no terminating NUL and no trailing newline.
-- **Clients per port.** The control and data ports have one client each: a new client that completes a valid handshake replaces the existing one (§3.3). The message port accepts up to `MAX_MESSAGE_CLIENTS` clients at once, and every message is sent to all of them (§5.3).
+- **Clients per port.** The control and data ports have one client each: a new client that completes a valid handshake replaces the existing one (§3.3). The message port accepts up to `MAX_MESSAGE_CLIENTS` clients at once, and every message is sent to all of them (§5.3). The preview port accepts up to `MAX_PREVIEW_CLIENTS`, and each gets the newest preview frame (§7).
 - **`request_id` 0 means "none"**, so clients never use it for a command.
 - **`image_id` belongs to the clients.** The control client chooses it in `CAPTURE`, and the server copies it unchanged into the messages and the data header for that frame. The server never checks, compares or refuses it: any value, 0 and repeats included. It exists only so the control and data clients, which may be separate programs, can do their own bookkeeping.
 - **`frame_seq` belongs to the server.** It is the server's own number for each accepted capture, and is what identifies a frame on the wire: the data client uses it to recognise a resent frame, and the control client to match events to its captures (§5.1, §6). It starts at a random 64-bit value when the server starts and goes up by 1 for each accepted `CAPTURE`, wrapping at 2^64, so it doesn't repeat across server restarts in practice.
@@ -30,6 +31,7 @@ This is the byte-exact specification of the protocol between the remote-camera s
 | `IMAGE_MAGIC` | `52 49 4D 47` (`"RIMG"`) | `0x474D4952` | `ImageDataHeader` |
 | `ACK_MAGIC` | `52 41 43 4B` (`"RACK"`) | `0x4B434152` | `DataAck` |
 | `GOODBYE_MAGIC` | `52 42 59 45` (`"RBYE"`) | `0x45594252` | `Goodbye` |
+| `PREVIEW_MAGIC` | `52 50 56 57` (`"RPVW"`) | `0x57565052` | `PreviewHeader` |
 
 ### Version
 
@@ -42,6 +44,7 @@ This is the byte-exact specification of the protocol between the remote-camera s
 | `CONTROL` | 0 |
 | `MESSAGE` | 1 |
 | `DATA` | 2 |
+| `PREVIEW` | 3 |
 
 | `ControlType` | Value | Payload |
 |---|---|---|
@@ -49,6 +52,8 @@ This is the byte-exact specification of the protocol between the remote-camera s
 | `CAPTURE` | 1 | `uint64 image_id` (8 bytes) |
 | `SET_EXPOSURE` | 2 | `int64 exposure_us` (8 bytes) |
 | `SET_GAIN` | 3 | `float32 gain` (4 bytes) |
+| `PREVIEW_START` | 4 | none (0 bytes) |
+| `PREVIEW_STOP` | 5 | none (0 bytes) |
 
 | `MessageStatus` | Value | Meaning |
 |---|---|---|
@@ -64,6 +69,8 @@ This is the byte-exact specification of the protocol between the remote-camera s
 | `FRAME_FAILED` | 3 | yes | `ERROR` | the camera cancelled or failed the frame; it will be sent to the data client with a non-OK status and no body |
 | `CAMERA_AVAILABLE` | 4 | no | `INFO` | the camera has been opened and captures are accepted |
 | `CAMERA_UNAVAILABLE` | 5 | no | `ERROR` | the camera could not be opened, or was lost; captures are refused. The text gives the reason |
+| `PREVIEW_STARTED` | 6 | no | `INFO` | the camera is in preview mode: preview frames are being sent, and captures are refused (§7) |
+| `PREVIEW_STOPPED` | 7 | no | `INFO` | the camera is back in capture mode (§7) |
 
 | `FrameStatus` | Value | Body |
 |---|---|---|
@@ -85,6 +92,8 @@ This is the byte-exact specification of the protocol between the remote-camera s
 | `MAX_QUEUED_MESSAGES` | 1000 messages | messages waiting to be written to one message client; beyond this that client's connection is ended, so a slow subscriber can't hold the others back |
 | `HANDSHAKE_TIMEOUT` | 5 s | time the server waits for a complete `Hello` |
 | `MAX_FRAME_BYTES` | 256 MiB | `ImageDataHeader.bytesused`; a client treats a larger value as a protocol error |
+| `MAX_PREVIEW_CLIENTS` | 4 | preview-port connections open at once |
+| `MAX_PREVIEW_BYTES` | 4 MiB | `PreviewHeader.length`; a client treats a larger value as a protocol error |
 
 ## 3. Handshake (all ports)
 
@@ -129,9 +138,9 @@ After this, the port's own traffic starts (§4–§6).
 A new connection always goes through the handshake on its own first. A connection that fails its handshake (a port scanner, a stray `telnet`) never disturbs the clients already there. **Once its `Hello` is valid:**
 
 - **Control and data ports: newest client wins.** The new client replaces the existing one, whose socket the server then closes. A replaced client with a different `client_id` is first sent a `Goodbye` (§3.5), so that it stops instead of reconnecting and taking the port back.
-- **Message port: the new client is added.** Two exceptions, both to cope with a client reconnecting before the server has noticed its old connection is dead:
-  1. If an existing message connection has the same `client_id`, it is closed and replaced.
-  2. If `MAX_MESSAGE_CLIENTS` connections are already open, the oldest is closed to make room.
+- **Message and preview ports: the new client is added.** Two exceptions, both to cope with a client reconnecting before the server has noticed its old connection is dead:
+  1. If an existing connection on that port has the same `client_id`, it is closed and replaced.
+  2. If `MAX_MESSAGE_CLIENTS` (message port) or `MAX_PREVIEW_CLIENTS` (preview port) connections are already open, the oldest is closed to make room.
 
 Replacing the data client counts as the old data connection ending (§6.3): any frame in flight goes back to waiting and is sent again to the new client.
 
@@ -197,6 +206,8 @@ The client should give each command a different `request_id`, for example a coun
 | `CAPTURE` | `"<Q"` | `image_id` | any value; the server never checks it (§1) |
 | `SET_EXPOSURE` | `"<q"` | `exposure_us`, microseconds | 1 to 2,147,483,647 |
 | `SET_GAIN` | `"<f"` | analogue gain | finite and > 0 |
+| `PREVIEW_START` | — | — | `length` must be 0 |
+| `PREVIEW_STOP` | — | — | `length` must be 0 |
 
 ### 4.3 How the server reads it
 
@@ -221,9 +232,11 @@ Every message client receives the reply; `client_id` and `request_id` tell the c
 | Command | `OK` reply | `ERROR` reply when |
 |---|---|---|
 | `STATUS` | the status text (§4.5) | never, unless the server has an internal error |
-| `CAPTURE` | the frame is accepted: queued on the camera, or, while the server is settling after a settings change (§6.5), waiting to be queued straight after its throwaway frames. If no data client is connected the text says the frame will be held | no camera; all buffers in use (every buffer holds a frame not yet delivered, or is promised to an earlier capture); draining for shutdown; the camera refused the request |
-| `SET_EXPOSURE` | the new value, applied to later captures; if it changed, settling starts (§6.5) | out of range |
-| `SET_GAIN` | the new value, applied to later captures; if it changed, settling starts (§6.5) | not finite, or ≤ 0 |
+| `CAPTURE` | the frame is accepted: queued on the camera, or, while the server is settling after a settings change (§6.5), waiting to be queued straight after its throwaway frames. If no data client is connected the text says the frame will be held | no camera; preview running (§7); all buffers in use (every buffer holds a frame not yet delivered, or is promised to an earlier capture); draining for shutdown; the camera refused the request |
+| `SET_EXPOSURE` | the new value, applied to later captures, and to the preview (§7.3); if it changed, settling starts (§6.5) | out of range |
+| `SET_GAIN` | the new value, applied to later captures, and to the preview (§7.3); if it changed, settling starts (§6.5) | not finite, or ≤ 0 |
+| `PREVIEW_START` | the preview is running, sent once its camera has started; or it was already running | raw frames not yet delivered; no camera; draining for shutdown; the camera couldn't be started in preview mode (§7.2) |
+| `PREVIEW_STOP` | the camera is open in capture mode again, sent once it is; or the preview wasn't running | the camera couldn't be opened in capture mode (§7.2) |
 
 **Ordering guarantee:** the `OK` reply to a `CAPTURE` is always sent before any `FRAME_*` event about that frame. The reply gives the control client the `frame_seq` that later events carry.
 
@@ -243,12 +256,16 @@ in_flight: 1
 data_client: connected
 settling: 0
 waiting: 0
+mode: capture
+preview_clients: 0
+preview_fps: 0.0
 ```
 
 - `camera` is `available` or `unavailable`.
 - `data_client` is `connected` or `disconnected`.
 - `settling` is the number of buffers lent to throwaway frames (§6.5); `waiting` is the number of accepted captures not yet given a buffer.
 - `capturing + ready + in_flight + buffers_free + settling = buffers_total`.
+- `mode` is `capture` or `preview`. `preview_clients` is the number of preview connections, in either mode. `preview_fps` is the rate of preview frames from the camera over the last second or so, 0.0 in capture mode. While previewing, the buffer lines describe the raw buffers, which are freed: `buffers_total` is 0.
 - The server may add new keys at the end in later versions. Clients ignore keys they don't know.
 
 ## 5. Message port
@@ -290,6 +307,7 @@ struct MessageHeader {
 | Command reply | non-zero | `NONE` | `OK` "Exposure set to 10000 us" |
 | Frame progress | 0 | `FRAME_CAPTURED` / `FRAME_DELIVERED` / `FRAME_FAILED` | `INFO` delivered, with `image_id` and `frame_seq` |
 | Camera state | 0 | `CAMERA_AVAILABLE` / `CAMERA_UNAVAILABLE` | `ERROR` "Camera not found, retrying" |
+| Camera mode | 0 | `PREVIEW_STARTED` / `PREVIEW_STOPPED` | `INFO` "Preview started" |
 | Other unprompted | 0 | `NONE` | `ERROR` "requestCompleted: unexpected request", `INFO` "Draining 3 frames before exit" |
 
 Messages are **pushed** as soon as the server has them. Camera errors are never held back until a `STATUS`.
@@ -306,7 +324,7 @@ A `CAMERA_UNAVAILABLE` that repeats unchanged on every retry is sent once, not o
 
 **No backlog.** Messages are not kept. A message produced while no message client is connected is discarded, and messages still queued for a connection when it ends are discarded with it. Messages are reports, not data: a frame's own outcome always reaches the data client in its header, whatever happens to the messages about it.
 
-So that a newly connected client still knows the camera's state, the server's first message to each new message client, straight after its handshake, is the current camera state: an unprompted `CAMERA_AVAILABLE` (`INFO`) or `CAMERA_UNAVAILABLE` (`ERROR`, with the reason). Anything else, such as what happened to earlier captures while it was away, the client finds out with `STATUS` or not at all.
+So that a newly connected client still knows the camera's state, the server's first message to each new message client, straight after its handshake, is the current camera state: an unprompted `CAMERA_AVAILABLE` (`INFO`) or `CAMERA_UNAVAILABLE` (`ERROR`, with the reason), followed by `PREVIEW_STARTED` if the server is in preview mode. Anything else, such as what happened to earlier captures while it was away, the client finds out with `STATUS` or not at all.
 
 ### 5.4 Client side
 
@@ -415,16 +433,97 @@ A new exposure or gain takes several frames to reach the sensor, and how many va
 - **Order and settings:** captures are taken in the order their commands arrived, each with the settings in force when its `CAPTURE` arrived. If the settings changed after a capture was accepted but before it went to the camera, the server settles at the capture's settings first.
 - **Cost:** a capture sent soon after a change waits for the throwaway frames: a few frame periods, longer with long exposures. The server's log says how many each change took (`Settled at exposure … after N throwaway frame(s)`).
 
-## 7. Socket options
+## 7. Preview port
+
+A low-resolution live view, for pointing and focusing the camera. Preview frames are disposable: a frame that can't be sent straight away is replaced by a newer one, never queued. This is unlike the data port, where nothing is dropped.
+
+### 7.1 Modes
+
+The server's camera is in one of two modes:
+
+- **Capture mode:** raw captures, as in §4–§6. The server starts in this mode.
+- **Preview mode:** the camera runs continuously in a binned sensor mode with the same field of view, and sends JPEG frames of a fixed size to every preview client. `CAPTURE` is refused ("Capture refused: preview running"). The raw buffers are freed.
+
+If the camera is lost in either mode, the server reopens it in the mode it was in.
+
+### 7.2 Switching
+
+- **`PREVIEW_START`:**
+  - Refused while any raw frame is captured but not yet delivered: "Preview refused: N raw frames not yet delivered". Nothing is lost; the client can retry once they have arrived (`FRAME_DELIVERED`).
+  - Refused when there is no camera, or while draining for shutdown.
+  - Otherwise the server closes the camera, opens it in preview mode and starts it. The `OK` reply is sent once it is running. If that fails, the reply is `ERROR` with the reason, and the server is left without a camera, retrying in capture mode, as after a lost camera.
+  - Already previewing: `OK`, and nothing changes.
+- **`PREVIEW_STOP`:** the server closes the camera and opens it in capture mode, with the usual warm-up. The `OK` reply is sent once it is open. If that fails, the reply is `ERROR` with the reason, and the server is left without a camera, retrying in capture mode. In capture mode already: `OK`, and nothing changes.
+- **Commands are handled one at a time,** so commands sent after a switch wait for it to finish.
+- **Messages:** `PREVIEW_STARTED` and `PREVIEW_STOPPED` are pushed to every message client when the mode changes, after the reply. A switch itself is not reported as `CAMERA_UNAVAILABLE`; only a failure is.
+
+### 7.3 Exposure and gain in preview mode
+
+`SET_EXPOSURE` and `SET_GAIN` set the same two values in both modes. In preview mode the camera uses:
+
+- **exposure:** the set exposure, capped at the preview's frame period (25 ms at 40 fps);
+- **gain:** the set gain, multiplied by the factor the exposure was cut by, up to the sensor's maximum analogue gain. 100 ms at gain 2 is previewed at 25 ms and gain 8, as bright as a capture would be. If the sensor's maximum is reached, the preview is darker.
+
+The preview takes no throwaway frames: a change shows a few frames later. `PreviewHeader` reports the exposure and gain each frame was actually taken with.
+
+### 7.4 `PreviewHeader`: 48 bytes, followed by `length` bytes of JPEG
+
+| Offset | Size | Type | Field | Value |
+|---|---|---|---|---|
+| 0 | 4 | `uint32` | `magic` | `PREVIEW_MAGIC` |
+| 4 | 8 | `uint64` | `preview_seq` | counts preview frames from the camera, from 0 when the server starts; gaps show frames this client didn't get |
+| 12 | 8 | `uint64` | `timestamp` | wall-clock time of the frame, ns since the Unix epoch (libcamera `FrameWallClock`); 0 if unknown |
+| 20 | 8 | `int64` | `exposure` | µs actually used; 0 if unknown |
+| 28 | 4 | `float32` | `analogue_gain` | gain actually used; 0 if unknown |
+| 32 | 4 | `uint32` | `width` | pixels |
+| 36 | 4 | `uint32` | `height` | rows |
+| 40 | 4 | `uint32` | `pixel_format` | fourcc `"JPEG"` (`0x4745504A`) |
+| 44 | 4 | `uint32` | `length` | JPEG bytes that follow, at most `MAX_PREVIEW_BYTES` |
+
+Python: `"<IQQqfIIII"`. C++: `static_assert(sizeof(PreviewHeader) == 48)`.
+
+```cpp
+#pragma pack(push, 1)
+struct PreviewHeader {
+    uint32_t magic;
+    uint64_t preview_seq;
+    uint64_t timestamp;
+    int64_t  exposure;
+    float    analogue_gain;
+    uint32_t width;
+    uint32_t height;
+    uint32_t pixel_format;
+    uint32_t length;
+};
+#pragma pack(pop)
+```
+
+The body is one complete baseline JPEG (JFIF, YCbCr 4:2:0, full range). Preview frames have no `image_id` or `frame_seq`: they aren't captures.
+
+### 7.5 Delivery
+
+- **Newest frame wins.** The server keeps only the newest encoded frame. Each preview client is sent whatever is newest whenever its socket can take another frame, so a slow client skips frames and is never sent an old one.
+- Each frame is written whole; a client that stops reading is disconnected after the 5 s send timeout, without holding up the others.
+- **Clients stay connected across switches.** In capture mode they are sent nothing.
+- There are no acknowledgements. The client sends nothing after `Hello`; any byte it sends is a protocol error and ends the connection.
+
+### 7.6 Preview client rules
+
+1. Read the 48-byte header and check `magic`. If it's wrong, the stream is out of sync: close and reconnect.
+2. If `length > MAX_PREVIEW_BYTES`, it's a protocol error: close and reconnect.
+3. Read exactly `length` bytes. If the connection fails before then, discard the partial frame.
+4. Keep only the newest frame if frames arrive faster than they are used.
+
+## 8. Socket options
 
 | Option | Server | Client |
 |---|---|---|
 | `SO_KEEPALIVE`: idle 5 s, interval 2 s, count 3 | all accepted sockets | all sockets |
-| `TCP_NODELAY` | control, message | control, data |
+| `TCP_NODELAY` | control, message, preview | control, data |
 | `SO_SNDTIMEO` 5 s | all accepted sockets | — |
 | `SO_REUSEADDR` | listening sockets | — |
 
-## 8. Test vectors
+## 9. Test vectors
 
 Every vector is in hex, byte order as sent. Both the server tests and the API tests encode these values and compare against the bytes, and decode the bytes and compare against the values.
 
@@ -438,6 +537,11 @@ Shared values: `client_id = 0x0123456789ABCDEF`, `image_id = 0x1122334455667788`
 **`Hello`, control role** (`role` 0, otherwise the same):
 ```
 52 43 41 4d 01 00 00 ef cd ab 89 67 45 23 01
+```
+
+**`Hello`, preview role** (`role` 3, otherwise the same):
+```
+52 43 41 4d 01 00 03 ef cd ab 89 67 45 23 01
 ```
 
 **`STATUS`** (`request_id` 10, `length` 0):
@@ -458,6 +562,16 @@ Shared values: `client_id = 0x0123456789ABCDEF`, `image_id = 0x1122334455667788`
 **`SET_GAIN`** (`request_id` 9, `length` 4, gain 2.0):
 ```
 03 09 00 00 00 04 00 00 00 00 00 00 40
+```
+
+**`PREVIEW_START`** (`request_id` 11, `length` 0):
+```
+04 0b 00 00 00 00 00 00 00
+```
+
+**`PREVIEW_STOP`** (`request_id` 12, `length` 0):
+```
+05 0c 00 00 00 00 00 00 00
 ```
 
 **`MessageHeader` + text, a command reply** (`client_id`, `request_id` 7, `image_id`, `frame_seq`, `OK`, `NONE`, text `"Capture requested"`, 17 bytes):
@@ -494,7 +608,22 @@ a4 a3 a2 a1 00 01 00 15 8d 3a 93 75 e4 12 18 00
 52 42 59 45 01 ef cd ab 89 67 45 23 01
 ```
 
-## 9. Example sessions
+**`MessageHeader`, preview started** (`client_id` 0, `request_id` 0, `image_id` 0, `frame_seq` 0, `INFO`, `PREVIEW_STARTED`, text `"Preview started"`, 15 bytes):
+```
+00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+00 00 00 00 00 00 00 00 00 00 00 00 02 06 0f 00
+00 00 50 72 65 76 69 65 77 20 73 74 61 72 74 65
+64
+```
+
+**`PreviewHeader`** (`preview_seq` `0xA1A2A3A4A5A6A7A8`, `timestamp` 1734700000123456789, `exposure` 25000, `analogue_gain` 8.0, `width` 640, `height` 480, `pixel_format` `0x4745504A`, `length` 10240):
+```
+52 50 56 57 a8 a7 a6 a5 a4 a3 a2 a1 15 8d 3a 93
+75 e4 12 18 a8 61 00 00 00 00 00 00 00 00 00 41
+80 02 00 00 e0 01 00 00 4a 50 45 47 00 28 00 00
+```
+
+## 10. Example sessions
 
 **Capture, with the control and data clients on different machines:**
 
@@ -535,7 +664,28 @@ data:        → data client:  ImageDataHeader(X, seq=N, attempt=1) + body
 data client  → data:    DataAck                   (seq N already received: copy discarded)
 ```
 
-## 10. Differences from improvements.md §3.4
+**Previewing, then capturing again:**
+
+```
+viewer       → preview: Hello(role=3, id=V)
+preview:     → viewer:  Hello(role=3, id=V)
+             (capture mode: nothing is sent)
+ctrl client  → control: PREVIEW_START(request_id=5)
+message:     → ctrl client:  OK   req=5  "Preview started"
+message:     → ctrl client:  INFO PREVIEW_STARTED
+preview:     → viewer:  PreviewHeader(seq=0) + JPEG
+preview:     → viewer:  PreviewHeader(seq=1) + JPEG
+preview:     → viewer:  PreviewHeader(seq=3) + JPEG   (seq 2 skipped: the viewer was slow)
+ctrl client  → control: CAPTURE(request_id=6, image_id=X)
+message:     → ctrl client:  ERROR req=6  "Capture refused: preview running"
+ctrl client  → control: PREVIEW_STOP(request_id=7)
+message:     → ctrl client:  OK   req=7  "Preview stopped"
+message:     → ctrl client:  INFO PREVIEW_STOPPED
+ctrl client  → control: CAPTURE(request_id=8, image_id=X)
+message:     → ctrl client:  OK   req=8 image=X seq=N  "Capture requested"
+```
+
+## 11. Differences from improvements.md §3.4
 
 - **`image_id` is opaque to the server.** It is never checked, and a repeated or zero `image_id` is accepted. improvements §3.4 had the server refuse a repeated cookie; that is dropped.
 - **A server-assigned `frame_seq`** is added to `MessageHeader` and `ImageDataHeader`. It identifies a frame for deduplication and event matching, since `image_id` may repeat.
@@ -549,4 +699,5 @@ data client  → data:    DataAck                   (seq N already received: cop
 - **Several message clients** (§3.3, §5.3): the message port accepts up to `MAX_MESSAGE_CLIENTS` and broadcasts every message to all of them. Control and data stay one client each.
 - **No message backlog.** improvements §3.3 kept up to 1000 messages for a reconnecting client; messages sent while no client is connected are now simply discarded (§5.3). The current camera state is sent on each new connection instead.
 - **A replaced control or data client is told** (`Goodbye`, §3.5), so two programs don't keep replacing each other.
+- **A preview port** (§7), from [preview_plan.md](preview_plan.md), which improvements.md doesn't have, with the `PREVIEW_START` and `PREVIEW_STOP` commands and the `PREVIEW_STARTED` and `PREVIEW_STOPPED` events.
 - **Fixed limits and timeouts** are given values: `MAX_CONTROL_PAYLOAD`, `MAX_MESSAGE_TEXT`, `MAX_QUEUED_MESSAGES`, `HANDSHAKE_TIMEOUT`, `MAX_FRAME_BYTES`.

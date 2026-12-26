@@ -63,7 +63,7 @@ From [server_design.md](server_design.md):
 ### 5.1 Two camera modes
 
 - **Capture mode:** exactly as today: full-resolution raw stream, raw pool, `PendingFrames`, warm-up.
-- **Preview mode:** a single `StreamRole::Viewfinder` stream, `YUV420`, at a fixed **640×480**. The sensor mode is chosen with the configuration's `sensorConfig`: binned 2028×1520, the fastest mode with the full field of view (decision 1). 640×480 has the sensor's 4:3 shape, so the ISP scales the whole image down without cropping it, and the preview shows exactly what a capture would. The pool is however many buffers libcamera allocates for the stream, as with the raw stream; the server doesn't choose the number. One request each, each mapped once. It never touches `PendingFrames`. The design works with any number from 1 up; step 2 reports how many the Pi gives.
+- **Preview mode:** a single `StreamRole::Viewfinder` stream, `YUV420`, at a fixed **640×480**. The sensor mode is chosen with the configuration's `sensorConfig`: binned 2028×1520, the fastest mode with the full field of view (decision 1). 640×480 has the sensor's 4:3 shape, so the ISP scales the whole image down without cropping it, and the preview shows exactly what a capture would. The pool is however many buffers libcamera allocates for the stream, as with the raw stream; the server doesn't choose the number. One request each, each mapped once. It never touches `PendingFrames`. The design works with any number from 1 up; on the Pi it is 4 (measured in step 2).
 - **The server starts in capture mode,** as now. If the camera is lost in either mode, it is reopened in the mode it was in.
 - **The simulated camera** gets a preview mode too: a moving test pattern at 640×480, with the exposure and gain in its metadata, so everything can be tested on the PC.
 
@@ -107,23 +107,24 @@ New control commands (protocol version stays 1; old command numbers unchanged):
   - Refused if any raw frame is still held (captured, not yet acknowledged), with "Preview refused: N raw frames not yet delivered". Nothing is lost, and the client can retry once they arrive (decision 3).
   - Otherwise: the camera is closed, opened in preview mode and started streaming. The reply comes once it is running, or is an error saying why it failed. A failure leaves the server in "no camera" and retrying, as a lost camera does now, in capture mode.
   - Already previewing: OK, nothing changes.
-- **`PREVIEW_STOP`:** the camera is closed and reopened in capture mode, with the usual warm-up. Already in capture mode: OK, nothing changes.
+- **`PREVIEW_STOP`:** the camera is closed and reopened in capture mode, with the usual warm-up. The reply comes once it is open, or is an error saying why it failed (the server is then in "no camera" and retrying, in capture mode). Already in capture mode: OK, nothing changes.
 - **`CAPTURE` while previewing:** refused, "Capture refused: preview running".
-- **Messages:** "Preview started" and "Preview stopped" are pushed on the message port, as camera news is now, so every listener knows which mode the camera is in.
-- **`STATUS`** gets a line: `mode: preview, 640x480 JPEG, 38.2 fps, 2 viewers`, or `mode: capture`.
+- **Messages:** "Preview started" and "Preview stopped" are pushed on the message port, as camera news is now, with the events `PREVIEW_STARTED` and `PREVIEW_STOPPED` so every listener knows which mode the camera is in without parsing text. A new message client is sent `PREVIEW_STARTED` after the camera state if the server is previewing.
+- **`STATUS`** gets three keys at the end: `mode: capture` or `mode: preview`, `preview_clients: 2`, `preview_fps: 38.2` (protocol.md §4.5).
 
 ### 5.5 Encoding
 
-- **JPEG, with libjpeg-turbo** (`libturbojpeg0-dev` on Raspberry Pi OS). It's in software, about 2–3 ms per 640×480 frame on a Pi 4 core, so 40 fps uses well under one core. It encodes YUV420 directly, with no colour conversion first.
+- **JPEG, with libjpeg-turbo** (`libturbojpeg0-dev` on Raspberry Pi OS). It's in software, and encodes YUV420 directly, with no colour conversion first.
+- **Copied out of the camera's buffer first** (measured in step 2 on the Pi 4): the camera's buffers are slow to read, so encoding straight from one takes about 11 ms a frame. Copying the frame (460 KB) into ordinary memory takes about 2.8 ms and encoding the copy about 4.5 ms, so about 7.3 ms in all: under 30 % of one core at 40 fps. The copy also lets the buffer go back to the camera sooner.
 - **The Pi 4's hardware encoder** could do MJPEG or H.264 instead, through V4L2. That's more code, a second set of buffers, and the Pi 5 has none, so it isn't worth it at this size.
-- **About 40 KB per frame,** so about 1.6 MB/s at 40 fps, which is fine over Wi-Fi.
+- **About 8–15 KB per frame** at quality 80 (measured in step 2), so under 0.6 MB/s at 40 fps.
 
 ### 5.6 Preview server
 
 - **A new `PreviewServer` on port 10004** (role 3), derived from `TCPServer` like `MessageServer`. Up to 4 viewers at once, with the same handshake, keepalive and newest-connection-closes-oldest rule.
 - **Newest frame wins, end to end:**
   - When a preview request completes, the callback hands it to the preview thread.
-  - The preview thread encodes the newest completed buffer, then queues its request again. Any older completed buffer is queued again without being encoded.
+  - The preview thread copies the newest completed buffer into ordinary memory, queues its request again straight away, then encodes the copy. Any older completed buffer is queued again without being copied or encoded.
   - The JPEG goes into a single "newest frame" slot. Each viewer has its own sending thread, which sends whatever is newest whenever its socket can take it. A slow viewer skips frames; a stalled one is dropped after `SEND_TIMEOUT`, like a stalled message client.
 - **Viewers can stay connected across switches.** In capture mode they just receive nothing.
 - **Separate from the raw path:** its own threads and buffers. The data port never waits for it.
@@ -138,8 +139,8 @@ New control commands (protocol version stays 1; old command numbers unchanged):
 |---|---|---|
 | `magic` | `uint32` | `"RPVW"` |
 | `preview_seq` | `uint64` | counts preview frames since the server started; gaps show skipped frames |
-| `timestamp` | `int64` | ns since the Unix epoch |
-| `exposure` | `int32` | µs actually used |
+| `timestamp` | `uint64` | ns since the Unix epoch, as in `ImageDataHeader` |
+| `exposure` | `int64` | µs actually used, as in `ImageDataHeader` |
 | `analogue_gain` | `float` | actually used |
 | `width`, `height` | `uint32` | |
 | `pixel_format` | `uint32` | DRM fourcc `JPEG` |
@@ -157,10 +158,10 @@ Preview frames have no `image_id`: they aren't captures, and the server has no o
 ## 6. Effect on what exists today
 
 - **Raw path:** unchanged in capture mode, apart from settling: a capture sent soon after a settings change waits for the throwaway frames (a few frame periods, more with long exposures). Refusals still mean only that the network hasn't freed enough buffers. The other new things it sees are "Capture refused: preview running" and the switch refusing while raw frames are held.
-- **Switching:** about a second each way, including the warm-up on the way back.
-- **Camera memory (CMA):** less in preview mode than in capture mode: the small preview buffers libcamera allocates, plus the binned raw buffers the pipeline keeps for itself. The capture-mode raw buffers are freed while previewing. Step 1 measures both.
-- **CPU:** JPEG encoding, well under one core at 40 fps.
-- **Network:** about 1.6 MB/s per viewer at 40 fps.
+- **Switching** (measured in step 2, to the first good frame): capture to preview about 0.35 s; preview to capture about 0.9 s, most of it the sensor's first full-resolution frames. The capture warm-up comes on top of the second.
+- **Camera memory (CMA):** less in preview mode than in capture mode: about 18 MB against about 69 MB, of 145 MB free (measured in step 2). The capture-mode raw buffers are freed while previewing.
+- **CPU:** copying and JPEG encoding, under 30 % of one core at 40 fps.
+- **Network:** under 0.6 MB/s per viewer at 40 fps.
 
 ## 7. Testing
 

@@ -1,4 +1,4 @@
-"""Encoding and decoding against the test vectors in docs/protocol.md §8."""
+"""Encoding and decoding against the test vectors in docs/protocol.md §9."""
 
 import dataclasses
 from collections.abc import Callable

@@ -1,5 +1,5 @@
 //
-// protocol.h against the test vectors in protocol.md §8: each struct encodes to exactly those bytes,
+// protocol.h against the test vectors in protocol.md §9: each struct encodes to exactly those bytes,
 // and those bytes decode to the same values.
 //
 
