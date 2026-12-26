@@ -188,3 +188,40 @@ if(LIBCAMERA_FOUND)
             ${LIBCAMERA_CFLAGS_OTHER}
     )
 endif()
+
+
+# Probe for the preview plan (tests/preview_probe.cpp): tries the preview mode on the real camera, with JPEG
+# encoding by libjpeg-turbo (libturbojpeg0-dev). Only on the Pi, and only built when asked for.
+
+if(LIBCAMERA_FOUND)
+    pkg_check_modules(TURBOJPEG libturbojpeg)
+endif()
+
+if(LIBCAMERA_FOUND AND TURBOJPEG_FOUND)
+    add_executable(preview_probe
+            tests/preview_probe.cpp
+    )
+
+    set_target_properties(preview_probe PROPERTIES EXCLUDE_FROM_ALL TRUE)
+
+    target_include_directories(preview_probe PRIVATE
+            ${LIBCAMERA_INCLUDE_DIRS}
+            ${TURBOJPEG_INCLUDE_DIRS}
+    )
+
+    target_link_directories(preview_probe PRIVATE
+            ${LIBCAMERA_LIBRARY_DIRS}
+            ${TURBOJPEG_LIBRARY_DIRS}
+    )
+
+    target_link_libraries(preview_probe PRIVATE
+            ${LIBCAMERA_LIBRARIES}
+            ${TURBOJPEG_LIBRARIES}
+            Threads::Threads
+    )
+
+    target_compile_options(preview_probe PRIVATE
+            ${LIBCAMERA_CFLAGS_OTHER}
+            ${TURBOJPEG_CFLAGS_OTHER}
+    )
+endif()
