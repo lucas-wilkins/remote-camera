@@ -126,6 +126,7 @@ add_executable(server_tests
         tests/test_message_server.cpp
         tests/test_pending_frames.cpp
         tests/test_protocol.cpp
+        tests/test_settle_check.cpp
         tests/test_tcp_server.cpp
         rc_utils.cpp
 )

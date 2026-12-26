@@ -36,9 +36,11 @@ struct SimOptions
     int failOpens = 0;            // the first N opens fail
     int startupFrames = 3;        // after each open, the first N frames are startup frames
     int failEvery = 0;            // every Nth frame (counted from 1, after startup) has an error; 0 for none
-    int disconnectAfter = 0;      // the camera disconnects after N frames in total; 0 for never. As with
-                                  // libcamera, buffers still queued then never come back
+    uint64_t disconnectAfterImage = 0;   // the camera disconnects after the frame for this image ID;
+                                         // 0 for never. As with libcamera, buffers still queued then
+                                         // never come back
     int settingsDelay = 2;        // frames before a request's exposure and gain take effect
+    bool reportSettingsFrom = true;   // say which request each frame's settings came from, as the Pi does
 };
 
 
@@ -76,12 +78,17 @@ private:
 
     int opens_ = 0;
     int framesSinceOpen_ = 0;
-    int framesTotal_ = 0;
 
     // The camera thread: the settings of the last settingsDelay requests, oldest first, and what the
-    // sensor runs at now.
-    std::deque<FrameSettings> requested_;
-    FrameSettings sensor_;
+    // sensor runs at now, each with the number of the request it came from.
+    struct Requested
+    {
+        FrameSettings settings;
+        uint64_t request = 0;
+    };
+
+    std::deque<Requested> requested_;
+    Requested sensor_;
 
     std::vector<std::vector<std::byte>> memory_;
     std::vector<std::vector<std::span<const std::byte>>> planes_;

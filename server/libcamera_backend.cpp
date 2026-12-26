@@ -327,6 +327,15 @@ void LibcameraBackend::requestCompleted(libcamera::Request* request)
     if (const auto value = metadata.get(libcamera::controls::AnalogueGain))
         completion.info.gain = *value;
 
+    completion.request = request->sequence();
+
+    // Which request's exposure and gain this frame was taken with. Only the Raspberry Pi pipeline
+    // reports it; headers without its controls (e.g. the PC's compile check) leave it unknown.
+#ifdef LIBCAMERA_HAS_RPI_VENDOR_CONTROLS_CONTROL_LIST_SEQUENCE
+    if (const auto value = metadata.get(libcamera::controls::rpi::ControlListSequence))
+        completion.info.settingsFrom = static_cast<uint64_t>(*value);
+#endif
+
     onComplete(completion);
 }
 

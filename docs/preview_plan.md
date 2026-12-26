@@ -82,20 +82,20 @@ Every preview request carries AE off and these values. Nothing is adjusted autom
 This applies in both modes, and is a change to capture mode as it works today.
 
 - **The server remembers the settings the camera was last given.** After `SET_EXPOSURE` or `SET_GAIN`, if either value now differs from those, the next frames are known to be wrong.
-- **Settling starts as soon as possible,** without waiting for a capture: the server queues 2 throwaway frames with the new settings. Throwaway frames are never sent and never counted as captures. The settings command's reply comes straight away, as now.
+- **Settling starts as soon as possible,** without waiting for a capture: the server queues throwaway frames with the new settings until one comes back showing them applied, at most 8, then reports an error (protocol.md §6.5). Throwaway frames are never sent and never counted as captures. The settings command's reply comes straight away, as now.
 
 **Proposal for the buffer pool.** The aim is to settle as soon as possible without changing what a refusal means: a capture is refused only when the network hasn't freed enough buffers.
 
 - **A fourth buffer state, *settling*,** beside free, capturing and held (ready or in flight). A settling buffer is a free buffer lent to a throwaway frame. It never leaves the server, and goes back to free as soon as its frame completes, within a frame period or two.
-- **Settling uses free buffers only, and needs just one.** The number of raw buffers is fixed by libcamera (2 on the Pi today), and settling never asks for more. With one free buffer, it is used twice in a row; if more happen to be free, the 2 throwaway frames can go together. If none is free (every buffer held for delivery), settling waits for the first buffer to be freed, and runs on it before anything else does. Another settings change while settling restarts the count of 2.
+- **Settling uses free buffers only, and needs just one.** The number of raw buffers is fixed by libcamera (2 on the Pi today), and settling never asks for more. With one free buffer, it is used again and again; if more happen to be free, throwaway frames go on them together. If none is free (every buffer held for delivery), settling waits for the first buffer to be freed, and runs on it before anything else does. Another settings change while settling starts it again.
 - **The refusal rule counts captures, not settling:** a capture is refused only when every buffer is capturing or held. A settling buffer counts as available, since it will be free within a frame period or two. Settling can therefore never cause a refusal, and a refusal still means network pressure, as now.
-- **A capture accepted onto a settling buffer waits in a small queue of accepted captures not yet bound to a buffer** (the stand-in). It holds at most one entry per settling buffer, so never more entries than libcamera's fixed number of buffers; it holds no image data, only the details below. Each entry is the capture's `image_id`, `frame_seq` and settings. As soon as the last throwaway frame has been queued, the entry is bound to the next buffer that comes back and queued to the camera. Its wait is bounded by the throwaway frames, never by the network.
-- **Captures with a free buffer go behind the throwaway frames too.** The camera completes requests in order, so a capture queued after the last throwaway request comes out after it, with the new settings, and needs no extra wait.
+- **A capture accepted onto a settling buffer waits in a small queue of accepted captures not yet bound to a buffer** (the stand-in). It holds at most one entry per settling buffer, so never more entries than libcamera's fixed number of buffers; it holds no image data, only the details below. Each entry is the capture's `image_id`, `frame_seq` and settings. As soon as a throwaway frame shows the settings applied, the entry is bound to the next buffer that comes back and queued to the camera. Its wait is bounded by the throwaway frames, never by the network.
+- **Captures with a free buffer wait too,** until settling is done, then go to the camera in order.
 - **Unchanged:** a capture is accepted, given its `frame_seq` and replied to straight away, as now; captures are taken in the order their commands arrived; each capture takes the settings in force when its `CAPTURE` arrived.
 
 - **Setting a value to what it already is** changes nothing, and nothing is thrown away.
-- **After the camera opens,** in either mode, its warm-up frames already carry the settings, so they count towards the 2.
-- **In preview mode,** a settings change shows up 2 frames later on its own; preview frames are disposable, so nothing is thrown away there. Stopping the preview reopens the camera in capture mode, and its warm-up settles the capture settings.
+- **After the camera opens,** in either mode, its warm-up frames already carry the settings, so if one shows them applied, nothing more is thrown away.
+- **In preview mode,** a settings change shows up a few frames later on its own; preview frames are disposable, so nothing is thrown away there. Stopping the preview reopens the camera in capture mode, and its warm-up settles the capture settings.
 - **The frame header still reports the exposure and gain actually used,** so a client can still check.
 - **protocol.md and the end-to-end tests change with it:** captures then come out with the settings asked for, and the tests no longer need to skip frames.
 
@@ -156,7 +156,7 @@ Preview frames have no `image_id`: they aren't captures, and the server has no o
 
 ## 6. Effect on what exists today
 
-- **Raw path:** unchanged in capture mode, apart from settling: a capture sent within 2 frame periods of a settings change waits for the throwaway frames (at most 0.2 s at full resolution, more with long exposures). Refusals still mean only that the network hasn't freed enough buffers. The other new things it sees are "Capture refused: preview running" and the switch refusing while raw frames are held.
+- **Raw path:** unchanged in capture mode, apart from settling: a capture sent soon after a settings change waits for the throwaway frames (a few frame periods, more with long exposures). Refusals still mean only that the network hasn't freed enough buffers. The other new things it sees are "Capture refused: preview running" and the switch refusing while raw frames are held.
 - **Switching:** about a second each way, including the warm-up on the way back.
 - **Camera memory (CMA):** less in preview mode than in capture mode: the small preview buffers libcamera allocates, plus the binned raw buffers the pipeline keeps for itself. The capture-mode raw buffers are freed while previewing. Step 1 measures both.
 - **CPU:** JPEG encoding, well under one core at 40 fps.
@@ -203,5 +203,5 @@ Each step builds and passes all existing tests before the next starts. Handoff n
 2. **Exposure and gain:** the same settings as captures. In preview mode the exposure is capped at the frame period and the gain raised to make up for it.
 3. **`PREVIEW_START` while raw frames are held:** refused until they are delivered.
 4. **Decoding JPEG in `client_api`:** with OpenCV, imported only when decoding is asked for.
-5. **Settling after a settings change:** the server throws away 2 frames when exposure or gain has changed, in capture mode too. This replaces the earlier rule that skipping them was the client's choice.
+5. **Settling after a settings change:** the server throws away frames when exposure or gain has changed, in capture mode too, until one shows the new settings applied (at most 8, then an error). The number isn't fixed: on the Pi it depends on frames waiting in libcamera's pipeline, so a fixed 2 wasn't enough. This replaces the earlier rule that skipping them was the client's choice.
 6. **When to settle:** as soon as possible after the settings change, using free buffers only, with captures that arrive meanwhile accepted and waiting at most for the throwaway frames (§5.3, proposal).

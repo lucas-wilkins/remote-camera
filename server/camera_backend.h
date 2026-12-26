@@ -17,6 +17,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -37,6 +38,10 @@ struct FrameInfo
     int64_t exposure = 0;        // us, 0 if unknown
     float gain = 0.0f;           // analogue gain actually used, 0 if unknown
     uint32_t bytesused = 0;
+
+    // The request whose exposure and gain this frame was taken with (its Completion::request), if the
+    // camera reports it. libcamera's Raspberry Pi pipeline does (controls::rpi::ControlListSequence).
+    std::optional<uint64_t> settingsFrom;
 };
 
 
@@ -65,6 +70,9 @@ struct Completion
     int buffer = -1;
     FrameResult result = FrameResult::Cancelled;
     FrameInfo info;
+
+    // The camera's number for this request: they go up by one per request queued, from 0 at each open.
+    uint64_t request = 0;
 };
 
 

@@ -36,7 +36,7 @@ std::string SimBackend::open()
 
     // A new open: the sensor takes the first request's settings at once.
     requested_.clear();
-    sensor_ = FrameSettings{};
+    sensor_ = Requested{};
 
     {
         std::lock_guard lock(mutex_);
@@ -165,11 +165,14 @@ void SimBackend::run()
             queue_.pop_front();
         }
 
-        // The settings the sensor actually runs at: those asked for settingsDelay frames ago.
-        if (framesSinceOpen_ == 0)
-            sensor_ = next.settings;
+        // The settings the sensor actually runs at: those asked for settingsDelay frames ago. Requests
+        // are numbered in the order they are taken, which is the order they were queued.
+        const Requested asked{next.settings, static_cast<uint64_t>(framesSinceOpen_)};
 
-        requested_.push_back(next.settings);
+        if (framesSinceOpen_ == 0)
+            sensor_ = asked;
+
+        requested_.push_back(asked);
 
         if (requested_.size() > static_cast<size_t>(std::max(options_.settingsDelay, 0)))
         {
@@ -178,15 +181,15 @@ void SimBackend::run()
         }
 
         // The exposure.
-        std::this_thread::sleep_for(std::chrono::microseconds(std::max<int64_t>(sensor_.exposureUs, 0)));
+        std::this_thread::sleep_for(std::chrono::microseconds(std::max<int64_t>(sensor_.settings.exposureUs, 0)));
 
         framesSinceOpen_++;
-        framesTotal_++;
 
         // The frame's outcome.
         Completion completion;
         completion.buffer = next.buffer;
         completion.result = FrameResult::Ok;
+        completion.request = asked.request;
 
         const int afterStartup = framesSinceOpen_ - options_.startupFrames;
 
@@ -198,9 +201,12 @@ void SimBackend::run()
         fill(next.buffer, next.settings.image_id);
 
         completion.info.bytesused = static_cast<uint32_t>(options_.frameBytes);
-        completion.info.exposure = sensor_.exposureUs;
-        completion.info.gain = sensor_.gain;
-        completion.info.frameDuration = sensor_.exposureUs;
+        completion.info.exposure = sensor_.settings.exposureUs;
+        completion.info.gain = sensor_.settings.gain;
+        completion.info.frameDuration = sensor_.settings.exposureUs;
+
+        if (options_.reportSettingsFrom)
+            completion.info.settingsFrom = sensor_.request;
         completion.info.timestamp = static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::system_clock::now().time_since_epoch()).count());
@@ -208,7 +214,7 @@ void SimBackend::run()
         onComplete(completion);
 
         // A disconnect: no more frames, and what is still queued never comes back.
-        if (options_.disconnectAfter > 0 && framesTotal_ == options_.disconnectAfter)
+        if (options_.disconnectAfterImage > 0 && next.settings.image_id == options_.disconnectAfterImage)
         {
             {
                 std::lock_guard lock(mutex_);
