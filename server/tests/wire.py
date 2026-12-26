@@ -17,16 +17,20 @@ from dataclasses import dataclass, field
 HELLO_MAGIC = 0x4D414352     # "RCAM"
 IMAGE_MAGIC = 0x474D4952     # "RIMG"
 ACK_MAGIC = 0x4B434152       # "RACK"
+PREVIEW_MAGIC = 0x57565052   # "RPVW"
+JPEG_FOURCC = 0x4745504A     # "JPEG"
 VERSION = 1
 
 HELLO = struct.Struct("<IHBQ")
 CONTROL_HEADER = struct.Struct("<BII")
 MESSAGE_HEADER = struct.Struct("<QIQQBBI")
 IMAGE_HEADER = struct.Struct("<IQQBHQIqqfIIIIQ")
+PREVIEW_HEADER = struct.Struct("<IQQqfIIII")
 ACK = struct.pack("<I", ACK_MAGIC)
 
 MAX_CONTROL_PAYLOAD = 4096
 MAX_MESSAGE_TEXT = 4096
+MAX_PREVIEW_BYTES = 4 * 1024 * 1024
 
 TIMEOUT = 10.0
 
@@ -39,6 +43,7 @@ class Role(enum.IntEnum):
     CONTROL = 0
     MESSAGE = 1
     DATA = 2
+    PREVIEW = 3
 
 
 class Command(enum.IntEnum):
@@ -46,6 +51,8 @@ class Command(enum.IntEnum):
     CAPTURE = 1
     SET_EXPOSURE = 2
     SET_GAIN = 3
+    PREVIEW_START = 4
+    PREVIEW_STOP = 5
 
 
 class Status(enum.IntEnum):
@@ -61,6 +68,8 @@ class Event(enum.IntEnum):
     FRAME_FAILED = 3
     CAMERA_AVAILABLE = 4
     CAMERA_UNAVAILABLE = 5
+    PREVIEW_STARTED = 6
+    PREVIEW_STOPPED = 7
 
 
 class FrameStatus(enum.IntEnum):
@@ -108,6 +117,19 @@ class ImageHeader:
     stride: int
     pixel_format: int
     format_modifier: int
+
+
+@dataclass(frozen=True)
+class PreviewHeader:
+    magic: int
+    preview_seq: int
+    timestamp: int
+    exposure: int
+    analogue_gain: float
+    width: int
+    height: int
+    pixel_format: int
+    length: int
 
 
 # Encoding
@@ -319,6 +341,39 @@ def read_frame(sock: socket.socket) -> tuple[ImageHeader, bytes]:
     return header, body
 
 
+# The preview port
+
+
+def read_preview(sock: socket.socket) -> tuple[PreviewHeader, bytes]:
+    """One preview frame: its header and its JPEG."""
+
+    header = PreviewHeader(*PREVIEW_HEADER.unpack(recv_exact(sock, PREVIEW_HEADER.size)))
+
+    if header.magic != PREVIEW_MAGIC:
+        raise WireError(f"preview header has the wrong magic number 0x{header.magic:08X}")
+
+    if header.length > MAX_PREVIEW_BYTES:
+        raise WireError(f"preview frame of {header.length} bytes is over the limit")
+
+    return header, recv_exact(sock, header.length)
+
+
+def jpeg_size(jpeg: bytes) -> tuple[int, int]:
+    """A JPEG's (width, height), from its frame header. Raises WireError if it isn't a whole baseline JPEG."""
+
+    if not jpeg.startswith(b"\xff\xd8") or not jpeg.endswith(b"\xff\xd9"):
+        raise WireError("not a whole JPEG: no start or end marker")
+
+    start = jpeg.find(b"\xff\xc0")
+
+    if start < 0:
+        raise WireError("not a baseline JPEG: no SOF0 marker")
+
+    height, width = struct.unpack_from(">HH", jpeg, start + 5)
+
+    return width, height
+
+
 # A whole session: control, message and data clients
 
 
@@ -383,6 +438,12 @@ class Session:
 
     def set_gain(self, gain: float) -> Message:
         return self.command(Command.SET_GAIN, gain_payload(gain))
+
+    def preview_start(self) -> Message:
+        return self.command(Command.PREVIEW_START)
+
+    def preview_stop(self) -> Message:
+        return self.command(Command.PREVIEW_STOP)
 
     def status(self) -> dict[str, str]:
         """STATUS, as its key: value lines."""

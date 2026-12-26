@@ -48,6 +48,8 @@ endif()
 
 add_executable(server
         main.cpp
+        jpeg_encoder.cpp
+        jpeg_encoder.h
         libcamera_backend.cpp
         libcamera_backend.h
         camera_backend.h
@@ -69,14 +71,17 @@ add_executable(test_capture
 
 target_include_directories(server PRIVATE
         ${LIBCAMERA_INCLUDE_DIRS}
+        ${TURBOJPEG_INCLUDE_DIRS}
 )
 
 target_link_directories(server PRIVATE
         ${LIBCAMERA_LIBRARY_DIRS}
+        ${TURBOJPEG_LIBRARY_DIRS}
 )
 
 target_link_libraries(server PRIVATE
         ${LIBCAMERA_LIBRARIES}
+        ${TURBOJPEG_LIBRARIES}
 )
 
 target_compile_options(server PRIVATE
@@ -169,6 +174,7 @@ target_link_libraries(server_tests PRIVATE
 add_executable(server_sim
         main.cpp
         sim_backend.cpp
+        jpeg_encoder.cpp
         rc_utils.cpp
 )
 
@@ -176,8 +182,17 @@ set_target_properties(server_sim PROPERTIES EXCLUDE_FROM_ALL TRUE)
 
 target_compile_definitions(server_sim PRIVATE REMOTE_CAMERA_SIM)
 
+target_include_directories(server_sim PRIVATE
+        ${TURBOJPEG_INCLUDE_DIRS}
+)
+
+target_link_directories(server_sim PRIVATE
+        ${TURBOJPEG_LIBRARY_DIRS}
+)
+
 target_link_libraries(server_sim PRIVATE
         Threads::Threads
+        ${TURBOJPEG_LIBRARIES}
 )
 
 

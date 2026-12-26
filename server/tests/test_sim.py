@@ -9,7 +9,9 @@ Each test starts its own server_sim with the options it needs, on ports of its o
   - each frame's events come after its capture's reply, and every message client sees the same messages;
   - protocol errors: an acknowledgement with no frame waiting, an extra acknowledgement, the wrong version;
   - two commands in one send, and one command sent a byte at a time;
-  - a minute of random bytes and random commands on all three ports, after which the server still works.
+  - the preview: started and stopped, its JPEG frames and their settings, captures refused meanwhile, and refused
+    itself while raw frames are held;
+  - a minute of random bytes and random commands on all four ports, after which the server still works.
 
 Standard library only; speaks protocol v1 through wire.py. Run in WSL:
   python3 server/tests/test_sim.py [--server server/build-wsl/server_sim] [--fuzz-seconds 60]
@@ -19,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import random
+import select
 import socket
 import struct
 import subprocess
@@ -27,14 +30,16 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
-from wire import (ACK, HELLO, VERSION, Command, Event, FrameStatus, ImageHeader, Message, MessageListener, Role,
-                  Session, Status, WireError, capture_payload, closed_by_server, connect_raw, encode_command,
-                  encode_hello, exposure_payload, gain_payload, recv_exact)
+from wire import (ACK, HELLO, JPEG_FOURCC, TIMEOUT, VERSION, Command, Event, FrameStatus, ImageHeader, Message, MessageListener,
+                  PreviewHeader, Role, Session, Status, WireError, capture_payload, closed_by_server, connect,
+                  connect_raw, encode_command, encode_hello, exposure_payload, gain_payload, jpeg_size, read_preview,
+                  recv_exact)
 
 HOST = "127.0.0.1"
 CONTROL_PORT = 11001
 MESSAGE_PORT = 11002
 DATA_PORT = 11003
+PREVIEW_PORT = 11004
 
 FRAME_BYTES = 64 * 1024
 
@@ -52,7 +57,7 @@ class Sim:
     """A server_sim process, and a session (control, message and data clients) on it."""
 
     def __init__(self, binary: Path, options: list[str], log_path: Path, connect_data: bool = True) -> None:
-        ports = ["-c", str(CONTROL_PORT), "-m", str(MESSAGE_PORT), "-d", str(DATA_PORT)]
+        ports = ["-c", str(CONTROL_PORT), "-m", str(MESSAGE_PORT), "-d", str(DATA_PORT), "-p", str(PREVIEW_PORT)]
 
         self.log_path: Path = log_path
         self._log = open(log_path, "w")
@@ -380,10 +385,219 @@ def test_command_framing(binary: Path, logs: Path) -> None:
         sim.close()
 
 
+def open_preview(client_id: int = 0x9E71E) -> socket.socket:
+    return connect(HOST, PREVIEW_PORT, Role.PREVIEW, client_id)
+
+
+def read_previews(sock: socket.socket, count: int) -> list[tuple[PreviewHeader, bytes]]:
+    sock.settimeout(TIMEOUT)
+
+    return [read_preview(sock) for _ in range(count)]
+
+
+def check_previews(previews: list[tuple[PreviewHeader, bytes]]) -> None:
+    """Whole 640x480 JPEGs, newest first never: preview_seq only goes up."""
+
+    for header, jpeg in previews:
+        check(header.pixel_format == JPEG_FOURCC, f"preview pixel format 0x{header.pixel_format:08X}, not JPEG")
+        check((header.width, header.height) == (640, 480), f"preview of {header.width}x{header.height}")
+        check(header.length == len(jpeg), "the preview header's length isn't the JPEG's")
+        check(jpeg_size(jpeg) == (640, 480), f"the JPEG is {jpeg_size(jpeg)}, not 640x480")
+
+    seqs = [header.preview_seq for header, _ in previews]
+    check(all(a < b for a, b in zip(seqs, seqs[1:])), f"preview_seq doesn't go up: {seqs}")
+
+
+def preview_taken_with(sock: socket.socket, exposure: int, gain: float, seconds: float = TIMEOUT) -> PreviewHeader:
+    """Read preview frames until one is taken with these settings. Frames already queued in the connection come
+    first, so this may read many."""
+
+    deadline = time.monotonic() + seconds
+    header: PreviewHeader | None = None
+
+    while time.monotonic() < deadline:
+        header, jpeg = read_preview(sock)
+        check_previews([(header, jpeg)])
+
+        if (header.exposure, header.analogue_gain) == (exposure, gain):
+            return header
+
+    taken = "nothing" if header is None else f"{header.exposure} us, gain {header.analogue_gain}"
+    raise Failure(f"no preview taken with {exposure} us, gain {gain} within {seconds:.0f} s (the last: {taken})")
+
+
+def nothing_arrives(sock: socket.socket, seconds: float) -> bool:
+    """Whether nothing arrives on the connection within the time."""
+
+    readable, _, _ = select.select([sock], [], [], seconds)
+
+    return not readable
+
+
+def test_preview_start_and_stop(binary: Path, logs: Path) -> None:
+    """PREVIEW_START: the reply, then PREVIEW_STARTED; JPEG frames to a preview client, taken with the preview's
+    exposure and gain; captures refused; STATUS says so; a new message client is told. PREVIEW_STOP: the reply, then
+    PREVIEW_STOPPED; no more preview frames; captures work again."""
+
+    sim = Sim(binary, [], logs / "test_sim_preview.log")
+    viewer: socket.socket | None = None
+
+    try:
+        sim.session.wait_open()
+
+        # A capture first, delivered, so the preview isn't refused.
+        check_ok(sim.session.capture(1), "capture 1")
+        header, body = sim.session.receive_frame()
+        check_pattern(header, body, 1)
+        check(eventually(sim.session.buffers_free), "the capture's buffer wasn't freed")
+
+        # Long enough that the preview has to cut it: 100 ms at gain 2 is previewed at 25 ms and gain 8.
+        check_ok(sim.session.set_exposure(100_000), "set exposure")
+        check_ok(sim.session.set_gain(2.0), "set gain")
+
+        viewer = open_preview()
+        check(nothing_arrives(viewer, 0.5), "a preview frame arrived in capture mode")
+
+        started = sim.session.preview_start()
+        check_ok(started, "preview start")
+        check(started.text == "Preview started", f"preview start replied {started.text!r}")
+
+        event = sim.messages.wait_for_event(Event.PREVIEW_STARTED)
+        check(sim.messages.messages.index(event) > sim.messages.messages.index(started),
+              "PREVIEW_STARTED came before the reply")
+
+        previews = read_previews(viewer, 20)
+        check_previews(previews)
+
+        # The newest frames carry the preview's settings, once they have reached the sensor.
+        last = previews[-1][0]
+        check((last.exposure, last.analogue_gain) == (25_000, 8.0),
+              f"previewed at {last.exposure} us, gain {last.analogue_gain}; expected 25000 us, gain 8")
+
+        status = sim.session.status()
+        check(status.get("mode") == "preview", f"STATUS mode is {status.get('mode')!r}")
+        check(status.get("buffers_total") == "0", f"STATUS buffers_total is {status.get('buffers_total')!r}")
+        check(status.get("preview_clients") == "1", f"STATUS preview_clients is {status.get('preview_clients')!r}")
+        check(float(status.get("preview_fps", "0")) > 20, f"STATUS preview_fps is {status.get('preview_fps')!r}")
+
+        refused = sim.session.capture(2)
+        check(refused.status == Status.ERROR and refused.text == "Capture refused: preview running",
+              f"capture while previewing: {refused.status.name} {refused.text!r}")
+
+        again = sim.session.preview_start()
+        check_ok(again, "preview start again")
+
+        # A new message client: the camera's state, then that the preview is running.
+        listener = MessageListener(HOST, MESSAGE_PORT, 0x7157E4)
+
+        try:
+            listener.read_for(0.5)
+            events = [message.event for message in listener.messages[:2]]
+            check(events == [Event.CAMERA_AVAILABLE, Event.PREVIEW_STARTED],
+                  f"a new message client was first told {[e.name for e in events]}")
+
+        finally:
+            listener.close()
+
+        # A settings change shows a few frames later, without throwaway frames: 10 ms at gain 3 isn't cut.
+        check_ok(sim.session.set_exposure(10_000), "set exposure while previewing")
+        check_ok(sim.session.set_gain(3.0), "set gain while previewing")
+
+        preview_taken_with(viewer, 10_000, 3.0)
+
+        stopped = sim.session.preview_stop()
+        check_ok(stopped, "preview stop")
+        check(stopped.text == "Preview stopped", f"preview stop replied {stopped.text!r}")
+        sim.messages.wait_for_event(Event.PREVIEW_STOPPED)
+
+        # Whatever was already on its way, then nothing.
+        viewer.settimeout(1.0)
+
+        try:
+            while True:
+                read_preview(viewer)
+
+        except socket.timeout:
+            pass
+
+        check(nothing_arrives(viewer, 1.0), "preview frames still arrive after PREVIEW_STOP")
+
+        status = sim.session.status()
+        check(status.get("mode") == "capture", f"STATUS mode is {status.get('mode')!r} after stopping")
+        check(status.get("buffers_total") == "2", f"STATUS buffers_total is {status.get('buffers_total')!r}")
+        check(status.get("preview_fps") == "0.0", f"STATUS preview_fps is {status.get('preview_fps')!r}")
+
+        check_ok(sim.session.preview_stop(), "preview stop again")
+
+        reply = sim.session.capture(3)
+        check_ok(reply, "capture 3")
+
+        header, body = sim.session.receive_frame()
+        check_pattern(header, body, 3)
+        check((header.exposure, header.analogue_gain) == (10_000, 3.0),
+              f"capture after the preview taken with {header.exposure} us, gain {header.analogue_gain}")
+
+        # Preview again: the viewer, still connected, gets frames again.
+        check_ok(sim.session.preview_start(), "preview start a second time")
+        check_previews(read_previews(viewer, 5))
+        check_ok(sim.session.preview_stop(), "preview stop a second time")
+
+    finally:
+        if viewer is not None:
+            viewer.close()
+
+        sim.close()
+
+
+def test_preview_refused_while_frames_held(binary: Path, logs: Path) -> None:
+    """With raw frames not yet delivered, PREVIEW_START is refused, and nothing is lost: the frames arrive once a
+    data client connects, and then the preview starts."""
+
+    sim = Sim(binary, [], logs / "test_sim_preview_refused.log", connect_data=False)
+
+    try:
+        sim.session.wait_open()
+
+        check_ok(sim.session.capture(11), "capture 11")
+        check_ok(sim.session.capture(12), "capture 12")
+
+        refused = sim.session.preview_start()
+        check(refused.status == Status.ERROR and refused.text == "Preview refused: 2 raw frames not yet delivered",
+              f"preview start with frames held: {refused.status.name} {refused.text!r}")
+
+        check(sim.session.status().get("mode") == "capture", "the mode changed on a refused PREVIEW_START")
+
+        sim.session.open_data()
+
+        for image_id in (11, 12):
+            header, body = sim.session.receive_frame()
+            check_pattern(header, body, image_id)
+
+        check(eventually(sim.session.buffers_free), "the frames' buffers weren't freed")
+
+        check_ok(sim.session.preview_start(), "preview start once delivered")
+        check_ok(sim.session.preview_stop(), "preview stop")
+
+    finally:
+        sim.close()
+
+
+def eventually(condition: Callable[[], bool], seconds: float = TIMEOUT) -> bool:
+    deadline = time.monotonic() + seconds
+
+    while not condition():
+        if time.monotonic() > deadline:
+            return False
+
+        time.sleep(0.05)
+
+    return True
+
+
 def fuzz_bytes(generator: random.Random, port: int) -> bytes:
     """Random bytes, or a valid Hello for the port's role followed by random commands or bytes."""
 
-    role = {CONTROL_PORT: Role.CONTROL, MESSAGE_PORT: Role.MESSAGE, DATA_PORT: Role.DATA}[port]
+    role = {CONTROL_PORT: Role.CONTROL, MESSAGE_PORT: Role.MESSAGE, DATA_PORT: Role.DATA, PREVIEW_PORT: Role.PREVIEW}[port]
 
     if generator.random() < 0.3:
         return generator.randbytes(generator.randint(1, 2000))
@@ -409,8 +623,8 @@ def fuzz_bytes(generator: random.Random, port: int) -> bytes:
 
 
 def test_random_bytes(binary: Path, logs: Path, seconds: float) -> None:
-    """Random bytes, random commands, and random connects and disconnects, on all three ports; then the server
-    still works."""
+    """Random bytes, random commands (PREVIEW_START and PREVIEW_STOP among them), and random connects and disconnects,
+    on all four ports; then the server still works."""
 
     sim = Sim(binary, ["--sim-startup-frames", "0"], logs / "test_sim_random_bytes.log")
     generator = random.Random(1234)
@@ -421,7 +635,7 @@ def test_random_bytes(binary: Path, logs: Path, seconds: float) -> None:
         deadline = time.monotonic() + seconds
 
         while time.monotonic() < deadline:
-            port = generator.choice([CONTROL_PORT, MESSAGE_PORT, DATA_PORT])
+            port = generator.choice([CONTROL_PORT, MESSAGE_PORT, DATA_PORT, PREVIEW_PORT])
 
             try:
                 sock = socket.create_connection((HOST, port), timeout=1)
@@ -440,6 +654,9 @@ def test_random_bytes(binary: Path, logs: Path, seconds: float) -> None:
         check(sim.alive(), "the server exited")
 
         sim.session = Session(HOST, CONTROL_PORT, MESSAGE_PORT, DATA_PORT)
+
+        # A random PREVIEW_START may have left the preview running.
+        check_ok(sim.session.preview_stop(), "preview stop")
 
         # Frames captured by random CAPTURE commands are delivered first.
         check_ok(sim.session.set_exposure(10_000), "set exposure")
@@ -470,6 +687,8 @@ def main() -> int:
         ("event order, and a second listener", lambda: test_event_order_and_listeners(args.server, args.logs)),
         ("protocol errors", lambda: test_protocol_errors(args.server, args.logs)),
         ("command framing", lambda: test_command_framing(args.server, args.logs)),
+        ("preview start and stop", lambda: test_preview_start_and_stop(args.server, args.logs)),
+        ("preview refused while raw frames are held", lambda: test_preview_refused_while_frames_held(args.server, args.logs)),
         (f"{args.fuzz_seconds:.0f} s of random bytes", lambda: test_random_bytes(args.server, args.logs, args.fuzz_seconds)),
     ]
 

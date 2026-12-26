@@ -51,7 +51,7 @@ void connect_listener(Client& client, MessageServer& server, size_t expected_cou
 
 void start_with_greeting(MessageServer& server)
 {
-    server.setGreeting([] { return GREETING; });
+    server.setGreeting([] { return std::vector<protocol::Message>{GREETING}; });
     server.start();
 }
 

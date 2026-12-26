@@ -4,6 +4,7 @@
 #include <csignal>
 #include <random>
 #include <condition_variable>
+#include <deque>
 #include <mutex>
 #include <numeric>
 #include <unordered_map>
@@ -13,7 +14,9 @@
 
 #include "camera_backend.h"
 #include "constants.h"
+#include "jpeg_encoder.h"
 #include "pending_frames.h"
+#include "preview_server.h"
 #include "protocol.h"
 #include "servers.h"
 #include "rc_utils.h"
@@ -154,7 +157,7 @@ private:
 
 
 /*
- * The server: three ports, and the camera behind them.
+ * The server: four ports, and the camera behind them.
  *
  * The ports come up first and stay up. A supervisor thread looks after the camera:
  *  - Closed: no camera. It tries to open one every few seconds; captures are refused with the reason.
@@ -174,6 +177,13 @@ private:
  * arrives meanwhile is accepted and waits, without a buffer, until settling is done; it is refused
  * only if the network hasn't freed enough buffers, as before. See pump().
  *
+ * Preview mode (protocol.md §7): PREVIEW_START closes the camera and opens it in preview mode, once no raw frame
+ * is held; PREVIEW_STOP opens it in capture mode again. In preview mode the raw buffers are freed and captures are
+ * refused. Each preview frame back from the camera goes to the preview thread, which copies the newest into
+ * ordinary memory, gives its buffer straight back to the camera, encodes the copy as JPEG and hands it to the
+ * preview port. Older frames go straight back to the camera. If the camera is lost, it is reopened in the mode it
+ * was in; if that fails in preview mode, the server goes back to capture mode.
+ *
  * Every frame's progress and every change in the camera's state is pushed as a message (protocol.md
  * §5.2). A frame's events never overtake the OK reply to its CAPTURE (§4.4): until that reply has been
  * sent, they are held back.
@@ -188,7 +198,7 @@ public:
     // The most throwaway frames taken for one change of exposure or gain (protocol.md §6.5).
     static constexpr int MAX_SETTLE_FRAMES = 8;
 
-    Main(int control_port, int message_port, int data_port, std::unique_ptr<CameraBackend> backend)
+    Main(int control_port, int message_port, int data_port, int preview_port, std::unique_ptr<CameraBackend> backend)
         : camera(std::move(backend)), frames(std::vector<int>{}, randomStart())
     {
         camera->onComplete = [this](const Completion& completion)
@@ -211,6 +221,7 @@ public:
         controlServer = new ControlServer(control_port);
         messageServer = new MessageServer(message_port);
         dataServer = new DataServer(data_port, frames, *camera, records);
+        previewServer = new PreviewServer(preview_port);
 
         // Control server callbacks
         controlServer->setCaptureCallback([this](uint64_t image_id)
@@ -233,6 +244,16 @@ public:
             return statusCallback();
         });
 
+        controlServer->setPreviewStartCallback([this]()
+        {
+            return previewStartCallback();
+        });
+
+        controlServer->setPreviewStopCallback([this]()
+        {
+            return previewStopCallback();
+        });
+
         controlServer->setResponseCallback([this](const Message& reply)
         {
             sendReply(reply);
@@ -249,7 +270,7 @@ public:
             pump();
         });
 
-        for (TCPServer* server : std::initializer_list<TCPServer*>{controlServer, messageServer, dataServer})
+        for (TCPServer* server : std::initializer_list<TCPServer*>{controlServer, messageServer, dataServer, previewServer})
         {
             server->setProblemCallback([this](const std::string& problem)
             {
@@ -257,17 +278,26 @@ public:
             });
         }
 
-        // A new message client is told the camera's state first.
+        // A new message client is told the camera's state first, then that the preview is running, if it is.
         messageServer->setGreeting([this]
         {
             std::lock_guard lock(cameraTextMutex);
-            return cameraState_;
+
+            std::vector<Message> greeting{cameraState_};
+
+            if (previewAnnounced)
+                greeting.push_back(modeMessage(CameraMode::Preview));
+
+            return greeting;
         });
 
         // Start the servers' threads now that they are fully set up, then the camera.
         controlServer->start();
         messageServer->start();
         dataServer->start();
+        previewServer->start();
+
+        previewThread = std::thread([this] { previewLoop(); });
 
         supervisor = std::thread([this] { supervise(); });
     }
@@ -287,11 +317,22 @@ public:
             cameraUsable = false;
         }
 
+        stopPreviewPipeline();
+
         // Stopping the camera cancels anything still in it; those completions run inside stop(), and
         // they use the pending list and the message server, so both must still exist.
         camera->stop();
 
+        {
+            std::lock_guard lock(previewMutex);
+            previewThreadStop = true;
+        }
+
+        previewWake.notify_all();
+        previewThread.join();
+
         // The data worker may be reading a buffer, so it stops before the buffers are freed.
+        delete previewServer;
         delete dataServer;
         delete messageServer;
 
@@ -386,6 +427,13 @@ private:
 
         messageServer->send(reply);
 
+        // A mode change made by this command is pushed after its reply.
+        if (modeEventAfterReply)
+        {
+            publish(*modeEventAfterReply);
+            modeEventAfterReply.reset();
+        }
+
         if (reply.status != MessageStatus::Ok || !awaitingReply.erase(reply.frame_seq))
             return;
 
@@ -398,6 +446,35 @@ private:
             publish(event);
 
         heldEvents.erase(held);
+    }
+
+    static Message modeMessage(CameraMode mode)
+    {
+        if (mode == CameraMode::Preview)
+            return Message{0, 0, 0, 0, MessageStatus::Info, MessageEvent::PreviewStarted, "Preview started"};
+
+        return Message{0, 0, 0, 0, MessageStatus::Info, MessageEvent::PreviewStopped, "Preview stopped"};
+    }
+
+    /*
+     * The mode has changed: every message client is told. From a command, after its reply; otherwise straight
+     * away. Not under eventOrderMutex.
+     */
+    void announceMode(CameraMode mode, bool afterReply)
+    {
+        {
+            std::lock_guard lock(cameraTextMutex);
+            previewAnnounced = mode == CameraMode::Preview;
+        }
+
+        if (afterReply)
+        {
+            std::lock_guard lock(eventOrderMutex);
+            modeEventAfterReply = modeMessage(mode);
+            return;
+        }
+
+        publish(modeMessage(mode));
     }
 
     // What a new message client is told about the camera.
@@ -464,6 +541,7 @@ private:
                 }
 
                 camera->close();
+                previewMode = false;
                 cameraState = CameraState::Closed;
                 nextAttempt = std::chrono::steady_clock::now();
 
@@ -476,52 +554,106 @@ private:
     // cameraMutex held.
     void tryOpen()
     {
+        const CameraMode mode = wantedMode;
+        const std::string error = openCamera(mode);
+
+        if (!error.empty())
+        {
+            openFailed(error);
+
+            // A preview that can't be reopened: back to capture mode, as for a failed PREVIEW_START.
+            if (mode == CameraMode::Preview)
+            {
+                wantedMode = CameraMode::Capture;
+                announceMode(CameraMode::Capture, false);
+            }
+
+            return;
+        }
+
+        opened(mode);
+
+        report(MessageStatus::Info, MessageEvent::CameraAvailable,
+            std::format("Camera opened: {}; {} startup frame(s) discarded", camera->description(),
+                mode == CameraMode::Capture ? warmUpDiscarded : size_t{0}));
+    }
+
+    /*
+     * Open the camera in a mode, and get it going: in capture mode, fresh buffer handles and the warm-up; in
+     * preview mode, the preview's frames, until a normal one has come back. Returns an error, or an empty string;
+     * on an error the camera is closed again. cameraMutex held, and the camera closed.
+     */
+    std::string openCamera(CameraMode mode)
+    {
         nextAttempt = std::chrono::steady_clock::now() + RETRY_INTERVAL;
         cameraDisconnected = false;
 
-        std::string error = camera->open(CameraMode::Capture);
+        // Set before anything is queued, so every frame back from the camera goes to the right place.
+        previewMode = mode == CameraMode::Preview;
+
+        std::string error = camera->open(mode);
 
         // Fresh buffers: one handle each, and a record for each one's frame. Nothing is pending while
-        // the camera is closed, so the pending list takes the new handles.
+        // the camera is closed, so the pending list takes the new handles. Preview buffers never hold a
+        // capture, so in preview mode the list has none.
         if (error.empty())
         {
-            std::vector<int> handles(camera->bufferCount());
+            const size_t raw = mode == CameraMode::Capture ? camera->bufferCount() : 0;
+
+            std::vector<int> handles(raw);
             std::iota(handles.begin(), handles.end(), 0);
 
-            records.assign(camera->bufferCount(), FrameRecord{});
+            records.assign(raw, FrameRecord{});
 
             if (!frames.reset(std::move(handles)))
                 error = "frames from the last camera are still pending";
         }
 
         if (error.empty())
-            error = warmUp();
+            error = mode == CameraMode::Capture ? warmUp() : startPreview();
 
-        // Still no camera. The same failure on every retry is only pushed once.
         if (!error.empty())
         {
+            stopPreviewPipeline();
+
             camera->stop();
             camera->close();
 
-            const std::string text = std::format(
-                "No camera: {}; trying again every {} s", error, RETRY_INTERVAL.count());
-
-            if (error != lastOpenError)
-                report(MessageStatus::Error, MessageEvent::CameraUnavailable, text);
-            else
-                std::cout << "ERROR: " << text << '\n';
-
-            lastOpenError = error;
-            setCameraState(MessageStatus::Error, MessageEvent::CameraUnavailable, text);
-
-            return;
+            warmingUp = false;
+            previewMode = false;
         }
 
+        return error;
+    }
+
+    // Still no camera, retrying every RETRY_INTERVAL. The same failure on every retry is only pushed once.
+    // cameraMutex held.
+    void openFailed(const std::string& error)
+    {
+        cameraState = CameraState::Closed;
+        nextAttempt = std::chrono::steady_clock::now() + RETRY_INTERVAL;
+
+        const std::string text = std::format(
+            "No camera: {}; trying again every {} s", error, RETRY_INTERVAL.count());
+
+        if (error != lastOpenError)
+            report(MessageStatus::Error, MessageEvent::CameraUnavailable, text);
+        else
+            std::cout << "ERROR: " << text << '\n';
+
+        lastOpenError = error;
+        setCameraState(MessageStatus::Error, MessageEvent::CameraUnavailable, text);
+    }
+
+    // The camera is open in a mode. cameraMutex held.
+    void opened(CameraMode mode)
+    {
         cameraState = CameraState::Open;
         lastOpenError.clear();
 
         // The warm-up frames carry its settings, so they may already have settled the camera at them.
-        // If not, or if the settings have changed since, pump() settles.
+        // If not, or if the settings have changed since, pump() settles. Preview mode takes no captures.
+        if (mode == CameraMode::Capture)
         {
             std::lock_guard lock(settleMutex);
 
@@ -534,9 +666,58 @@ private:
 
         setCameraState(MessageStatus::Info, MessageEvent::CameraAvailable,
             std::format("Camera available: {}", camera->description()));
+    }
 
-        report(MessageStatus::Info, MessageEvent::CameraAvailable,
-            std::format("Camera opened: {}; {} startup frame(s) discarded", camera->description(), warmUpDiscarded));
+    // Stop and close the open camera, to switch modes. Nothing is pending. cameraMutex held.
+    void closeCamera()
+    {
+        {
+            std::lock_guard lock(settleMutex);
+            cameraUsable = false;
+        }
+
+        stopPreviewPipeline();
+
+        // Throwaway frames still in the camera come back cancelled.
+        camera->stop();
+
+        {
+            std::lock_guard lock(settleMutex);
+
+            frames.reclaimLent();
+            lentSettings.clear();
+        }
+
+        camera->close();
+
+        previewMode = false;
+        cameraState = CameraState::Closed;
+    }
+
+    /*
+     * Close the open camera and open it in another mode. Returns an error, or an empty string; on an error there
+     * is no camera, and it is retried in capture mode. cameraMutex held.
+     */
+    std::string switchMode(CameraMode to)
+    {
+        closeCamera();
+
+        const std::string error = openCamera(to);
+
+        if (!error.empty())
+        {
+            wantedMode = CameraMode::Capture;
+            openFailed(error);
+
+            return error;
+        }
+
+        wantedMode = to;
+        opened(to);
+
+        std::cout << std::format("Camera reopened: {}\n", camera->description());
+
+        return "";
     }
 
     // cameraMutex held.
@@ -557,6 +738,8 @@ private:
 
             cameraUsable = false;
         }
+
+        stopPreviewPipeline();
 
         // After a disconnect, stop() returns nothing, so frames still in the camera are failed here and
         // sent to the data client as such. Waiting for them would keep the camera's buffers, and the
@@ -906,6 +1089,12 @@ private:
     {
         try
         {
+            if (previewMode)
+            {
+                previewCompleted(completion);
+                return;
+            }
+
             if (warmingUp)
             {
                 warmUpCompleted(completion);
@@ -970,6 +1159,304 @@ private:
         }
     }
 
+    /*
+     * Start the preview: every preview buffer is queued, and the preview thread keeps them going. Returns once a
+     * normal frame has come back, or an error. cameraMutex held; the camera open in preview mode.
+     */
+    std::string startPreview()
+    {
+        {
+            std::lock_guard lock(previewMutex);
+
+            previewRunning = true;
+            previewRun++;
+            previewGotFrame = false;
+            previewDone.clear();
+            previewTimes.clear();
+            previewFormat = camera->format();
+            previewQueueError.clear();
+        }
+
+        for (size_t buffer = 0; buffer < camera->bufferCount(); buffer++)
+        {
+            std::lock_guard lock(previewMutex);
+
+            const std::string error = camera->queue(static_cast<int>(buffer), settings(0));
+
+            if (!error.empty())
+                return std::format("preview: the camera refused a request ({})", error);
+        }
+
+        std::unique_lock lock(previewMutex);
+
+        const bool running = previewFirstFrame.wait_for(lock, WARM_UP_TIMEOUT, [this]
+        {
+            return previewGotFrame;
+        });
+
+        if (!running)
+            return "preview: no normal frame from the camera in time";
+
+        return "";
+    }
+
+    // Nothing more goes to the camera, or to preview clients, from this preview. Before camera->stop().
+    void stopPreviewPipeline()
+    {
+        {
+            std::lock_guard lock(previewMutex);
+
+            previewRunning = false;
+            previewDone.clear();
+            previewTimes.clear();
+        }
+
+        previewServer->clear();
+    }
+
+    // The camera's thread: a preview frame is back. It goes to the preview thread, which gives it back.
+    void previewCompleted(const Completion& completion)
+    {
+        std::lock_guard lock(previewMutex);
+
+        // The camera is stopping: nothing goes back to it.
+        if (!previewRunning || completion.result == FrameResult::Cancelled)
+            return;
+
+        if (completion.result == FrameResult::Ok)
+        {
+            const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
+
+            previewTimes.push_back(now);
+
+            while (now - previewTimes.front() > PREVIEW_FPS_WINDOW)
+                previewTimes.pop_front();
+
+            if (!previewGotFrame)
+            {
+                previewGotFrame = true;
+                previewFirstFrame.notify_all();
+            }
+        }
+
+        previewDone.push_back(completion);
+        previewWake.notify_all();
+    }
+
+    // Give a preview buffer back to the camera. previewMutex held, and the preview running.
+    void requeuePreview(int buffer)
+    {
+        const std::string error = camera->queue(buffer, settings(0));
+
+        // Reported once per preview; that buffer is out of use until the camera is next opened.
+        if (!error.empty() && previewQueueError.empty())
+        {
+            previewQueueError = error;
+
+            std::cerr << std::format("Preview: the camera refused buffer {} ({})\n", buffer, error);
+        }
+    }
+
+    /*
+     * The preview thread. Of the frames back from the camera, the newest normal one is copied out of its buffer
+     * (camera buffers are slow to read); every buffer goes straight back to the camera; then the copy is encoded
+     * and handed to the preview port. Nothing it does may end it.
+     */
+    void previewLoop()
+    {
+        JpegEncoder encoder;
+
+        std::vector<std::byte> copy;
+        std::vector<uint8_t> jpeg;
+
+        while (true)
+        {
+
+            PreviewFrameInfo info;
+            StreamFormat format;
+            uint64_t run = 0;
+            std::array<std::span<const std::byte>, 3> planes;
+
+            // Take what has come back; copy the newest normal frame; give every buffer back.
+            {
+                std::unique_lock lock(previewMutex);
+
+                previewWake.wait(lock, [this]
+                {
+                    return previewThreadStop || !previewDone.empty();
+                });
+
+                if (previewThreadStop)
+                    return;
+
+                std::vector<Completion> done;
+                done.swap(previewDone);
+
+                if (!previewRunning)
+                    continue;
+
+                const auto newest = std::find_if(done.rbegin(), done.rend(), [](const Completion& completion)
+                {
+                    return completion.result == FrameResult::Ok;
+                });
+
+                try
+                {
+                    if (newest != done.rend())
+                    {
+                        planes = copyPlanes(camera->planes(newest->buffer), copy);
+
+                        format = previewFormat;
+                        run = previewRun;
+
+                        info.previewSeq = ++previewSeq;
+                        info.timestamp = newest->info.timestamp;
+                        info.exposure = newest->info.exposure;
+                        info.gain = newest->info.gain;
+                        info.width = format.width;
+                        info.height = format.height;
+                    }
+                }
+                catch (const std::exception& e)
+                {
+                    std::cerr << std::format("Preview: copying a frame failed: {}\n", e.what());
+                    run = 0;
+                }
+
+                for (const Completion& completion : done)
+                    requeuePreview(completion.buffer);
+
+                if (run == 0)
+                    continue;
+            }
+
+            // Encode the copy, holding nothing up.
+            const std::string error = encoder.encode(planes, format.width, format.height, format.stride, jpeg);
+
+            if (!error.empty())
+            {
+                std::cerr << std::format("Preview: JPEG encoding failed: {}\n", error);
+                continue;
+            }
+
+            // Only to the preview it came from, not one stopped meanwhile.
+            std::lock_guard lock(previewMutex);
+
+            if (previewRunning && previewRun == run)
+                previewServer->publish(info, jpeg);
+        }
+    }
+
+    // Copy a preview frame's Y, U and V planes into ordinary memory, and return them there.
+    static std::array<std::span<const std::byte>, 3> copyPlanes(const std::vector<std::span<const std::byte>>& planes,
+                                                                std::vector<std::byte>& copy)
+    {
+        if (planes.size() != 3)
+            throw std::runtime_error(std::format("a preview frame has {} planes, not 3", planes.size()));
+
+        copy.resize(planes[0].size() + planes[1].size() + planes[2].size());
+
+        std::array<std::span<const std::byte>, 3> copied;
+        size_t offset = 0;
+
+        for (size_t i = 0; i < 3; i++)
+        {
+            std::copy(planes[i].begin(), planes[i].end(), copy.begin() + static_cast<std::ptrdiff_t>(offset));
+
+            copied[i] = std::span<const std::byte>(copy.data() + offset, planes[i].size());
+            offset += planes[i].size();
+        }
+
+        return copied;
+    }
+
+    // Preview frames a second from the camera, over the last PREVIEW_FPS_WINDOW; 0 if none.
+    double previewFps()
+    {
+        std::lock_guard lock(previewMutex);
+
+        if (previewTimes.size() < 2)
+            return 0.0;
+
+        // None recently: the preview has stalled.
+        if (std::chrono::steady_clock::now() - previewTimes.back() > PREVIEW_FPS_WINDOW)
+            return 0.0;
+
+        const std::chrono::duration<double> span = previewTimes.back() - previewTimes.front();
+
+        if (span.count() <= 0.0)
+            return 0.0;
+
+        return static_cast<double>(previewTimes.size() - 1) / span.count();
+    }
+
+    // PREVIEW_START (protocol.md §7.2). Throws to refuse, or if the switch failed.
+    std::string previewStartCallback()
+    {
+        if (draining)
+            throw std::runtime_error("Preview refused: draining for shutdown");
+
+        std::lock_guard lock(cameraMutex);
+
+        if (wantedMode == CameraMode::Preview)
+            return "Preview already running";
+
+        if (cameraState == CameraState::Closed)
+            throw std::runtime_error(std::format("Preview refused: no camera ({})", lastOpenError));
+
+        if (cameraState == CameraState::Lost)
+            throw std::runtime_error("Preview refused: the camera was lost");
+
+        // Raw frames not yet delivered, including captures accepted but not yet taken.
+        const size_t held = frames.pending().size();
+
+        if (held > 0)
+            throw std::runtime_error(std::format("Preview refused: {} raw frames not yet delivered", held));
+
+        const std::string error = switchMode(CameraMode::Preview);
+
+        if (!error.empty())
+        {
+            throw std::runtime_error(std::format(
+                "Preview failed: {}; no camera, trying again every {} s in capture mode", error, RETRY_INTERVAL.count()));
+        }
+
+        announceMode(CameraMode::Preview, true);
+
+        return "Preview started";
+    }
+
+    // PREVIEW_STOP (protocol.md §7.2). Throws if the camera couldn't be opened in capture mode.
+    std::string previewStopCallback()
+    {
+        std::lock_guard lock(cameraMutex);
+
+        if (wantedMode == CameraMode::Capture)
+            return "Preview not running";
+
+        // No camera just now: it will be opened in capture mode when it next is.
+        if (cameraState != CameraState::Open)
+        {
+            wantedMode = CameraMode::Capture;
+            announceMode(CameraMode::Capture, true);
+
+            return "Preview stopped (no camera; it will be opened in capture mode)";
+        }
+
+        const std::string error = switchMode(CameraMode::Capture);
+
+        announceMode(CameraMode::Capture, true);
+
+        if (!error.empty())
+        {
+            throw std::runtime_error(std::format(
+                "Preview stopped, but the camera couldn't be opened in capture mode: {}; trying again every {} s",
+                error, RETRY_INTERVAL.count()));
+        }
+
+        return "Preview stopped";
+    }
+
     static FrameStatus failureStatus(FrameResult result)
     {
         return result == FrameResult::Cancelled ? FrameStatus::Cancelled : FrameStatus::CameraError;
@@ -1021,10 +1508,13 @@ private:
     std::string statusCallback()
     {
         bool available = false;
+        bool previewing = false;
 
         {
             std::lock_guard lock(cameraMutex);
+
             available = cameraState == CameraState::Open;
+            previewing = wantedMode == CameraMode::Preview;
         }
 
         const PendingFrames<int>::Counts counts = frames.counts();
@@ -1046,7 +1536,10 @@ private:
             "in_flight: {}\n"
             "data_client: {}\n"
             "settling: {}\n"
-            "waiting: {}",
+            "waiting: {}\n"
+            "mode: {}\n"
+            "preview_clients: {}\n"
+            "preview_fps: {:.1f}",
             available ? "available" : "unavailable",
             exposureTime.load(),
             gain,
@@ -1057,7 +1550,10 @@ private:
             counts.inFlight,
             dataServer->connected() ? "connected" : "disconnected",
             counts.lent,
-            counts.waiting);
+            counts.waiting,
+            previewing ? "preview" : "capture",
+            previewServer->clientCount(),
+            previewing ? previewFps() : 0.0);
     }
 
     ControlServer::CaptureResult captureCallback(uint64_t image_id)
@@ -1066,6 +1562,9 @@ private:
             return {false, "Capture refused: draining for shutdown"};
 
         std::lock_guard lock(cameraMutex);
+
+        if (wantedMode == CameraMode::Preview)
+            return {false, "Capture refused: preview running"};
 
         if (cameraState == CameraState::Closed)
             return {false, std::format("Capture refused: no camera ({})", lastOpenError)};
@@ -1139,6 +1638,7 @@ private:
     ControlServer* controlServer = nullptr;
     MessageServer* messageServer = nullptr;
     DataServer* dataServer = nullptr;
+    PreviewServer* previewServer = nullptr;
 
     std::atomic<int64_t> exposureTime{10000};
     std::atomic<float> analogueGain{2.0f};
@@ -1161,20 +1661,24 @@ private:
     std::atomic<uint64_t> throwawayFrames{0};
 
     // The camera's state. open(), stop(), close(), and queue() for captures, happen under cameraMutex.
+    // wantedMode is the mode the camera is in, or will be opened in next.
     std::mutex cameraMutex;
     CameraState cameraState = CameraState::Closed;
+    CameraMode wantedMode = CameraMode::Capture;
     std::string lastOpenError = "not opened yet";
     std::chrono::steady_clock::time_point nextAttempt{};
 
-    // What a new message client is told first: the camera's state.
+    // What a new message client is told first: the camera's state, and whether the preview is running.
     std::mutex cameraTextMutex;
     Message cameraState_;
+    bool previewAnnounced = false;
 
     // Frame events held back until their capture's reply has been sent (frame_seq -> events, in order).
     // Taken after cameraMutex, never before it.
     std::mutex eventOrderMutex;
     std::unordered_set<uint64_t> awaitingReply;
     std::unordered_map<uint64_t, std::vector<Message>> heldEvents;
+    std::optional<Message> modeEventAfterReply;   // PREVIEW_STARTED or STOPPED, for after a command's reply
 
     // The supervisor thread.
     std::thread supervisor;
@@ -1202,6 +1706,30 @@ private:
     FrameSettings warmUpSettings;
     SettleCheck warmUpCheck;
     bool warmUpApplied = false;
+
+    /*
+     * Preview: see previewLoop(). previewMode is set while the camera is open in preview mode, so its frames go to
+     * previewCompleted(). The rest is under previewMutex, taken after cameraMutex, never before it. While
+     * previewRunning is set, preview buffers go back to the camera and frames to the preview port; it is cleared
+     * before the camera stops, so nothing touches the buffers once they are freed. previewRun counts previews, so a
+     * frame encoded for one that has stopped isn't sent.
+     */
+    static constexpr std::chrono::seconds PREVIEW_FPS_WINDOW{1};
+
+    std::atomic<bool> previewMode{false};
+    std::mutex previewMutex;
+    std::condition_variable previewWake;
+    std::condition_variable previewFirstFrame;
+    bool previewRunning = false;
+    bool previewThreadStop = false;
+    bool previewGotFrame = false;
+    uint64_t previewRun = 0;
+    uint64_t previewSeq = 0;
+    StreamFormat previewFormat;
+    std::vector<Completion> previewDone;                              // back from the camera, not yet given back
+    std::deque<std::chrono::steady_clock::time_point> previewTimes;   // normal frames back, for preview_fps
+    std::string previewQueueError;
+    std::thread previewThread;
 };
 
 
@@ -1219,7 +1747,10 @@ int main(int argc, char* argv[])
             cxxopts::value<int>()->default_value(std::to_string(DEFAULT_MESSAGE_PORT)))
         ("d,data",
             "TCP port for data",
-            cxxopts::value<int>()->default_value(std::to_string(DEFAULT_DATA_PORT)));
+            cxxopts::value<int>()->default_value(std::to_string(DEFAULT_DATA_PORT)))
+        ("p,preview",
+            "TCP port for the preview",
+            cxxopts::value<int>()->default_value(std::to_string(DEFAULT_PREVIEW_PORT)));
 
 #ifdef REMOTE_CAMERA_SIM
     options.add_options("Simulated camera")
@@ -1258,6 +1789,7 @@ int main(int argc, char* argv[])
     int control_port = result["control"].as<int>();
     int data_port = result["data"].as<int>();
     int message_port = result["message"].as<int>();
+    int preview_port = result["preview"].as<int>();
 
 #ifdef REMOTE_CAMERA_SIM
     SimOptions sim;
@@ -1289,7 +1821,7 @@ int main(int argc, char* argv[])
 
     try
     {
-        Main main(control_port, message_port, data_port, std::move(backend));
+        Main main(control_port, message_port, data_port, preview_port, std::move(backend));
 
         int sig;
         sigwait(&set, &sig);

@@ -43,6 +43,7 @@ HOST = "127.0.0.1"
 CONTROL_PORT = 10101
 MESSAGE_PORT = 10102
 DATA_PORT = 10103
+PREVIEW_PORT = 10104
 
 # Proxies in front of those ports, for tests that cut connections.
 PROXY_CONTROL_PORT = 10111
@@ -65,7 +66,8 @@ class ServerProcess:
 
     def __init__(self, binary: Path, extra: list[str], log_name: str) -> None:
         self.binary: Path = binary
-        self.arguments: list[str] = ["-c", str(CONTROL_PORT), "-m", str(MESSAGE_PORT), "-d", str(DATA_PORT), *extra]
+        self.arguments: list[str] = ["-c", str(CONTROL_PORT), "-m", str(MESSAGE_PORT), "-d", str(DATA_PORT),
+                                      "-p", str(PREVIEW_PORT), *extra]
         self.log_path: str = f"/tmp/{log_name}.log"
         self.process: subprocess.Popen[str] | None = None
         self.pid: int = 0
@@ -167,7 +169,7 @@ def server(request: pytest.FixtureRequest) -> Iterator[ServerProcess]:
 
     # The last test's server may have only just gone: WSL's localhost relay lets go of a port a moment later.
     def busy() -> list[int]:
-        return [port for port in (CONTROL_PORT, MESSAGE_PORT, DATA_PORT) if port_in_use(port)]
+        return [port for port in (CONTROL_PORT, MESSAGE_PORT, DATA_PORT, PREVIEW_PORT) if port_in_use(port)]
 
     if not eventually(lambda: not busy(), timeout=10.0):
         pytest.fail(f"something is already listening on port(s) {busy()}")

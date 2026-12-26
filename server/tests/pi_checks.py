@@ -49,6 +49,15 @@ settling (a new exposure or gain takes 2 frames to reach the sensor; the server 
      captures are refused as before. Once the frames are delivered, the next capture has the new settings.
   4. Setting a value to what it already is takes no throwaway frames; a different value does.
 
+preview:
+  1. With a raw frame not yet acknowledged, PREVIEW_START is refused, and the frame is still delivered.
+  2. PREVIEW_START: the reply, then PREVIEW_STARTED; whole 640x480 JPEGs at 36 fps or more, as received and as
+     STATUS reports; STATUS says preview mode with no raw buffers; captures are refused.
+  3. In preview mode, 100 ms at gain 2 is taken at about 25 ms and gain 8; 20 ms at gain 2 as it is.
+  4. PREVIEW_STOP: the reply, then PREVIEW_STOPPED; preview frames stop; a capture works, with its settings.
+  5. Switching to the preview and back 5 times, with a preview frame and a capture each time, leaves every raw
+     buffer free.
+
 drain (losing nothing across two machines is tests/pi_loss_test.py, run by hand):
   1. Ctrl-C with frames outstanding and a data client connected: the server says it is waiting, delivers them
      all, then exits cleanly.
@@ -76,13 +85,14 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from wire import (ACK, Command, Event, FrameStatus, ImageHeader, Message, MessageListener, Session, Status,
-                  WireError, read_image_header, recv_exact)
+from wire import (ACK, JPEG_FOURCC, Command, Event, FrameStatus, ImageHeader, Message, MessageListener, PreviewHeader,
+                  Role, Session, Status, WireError, connect, jpeg_size, read_image_header, read_preview, recv_exact)
 
 HOST = "127.0.0.1"
 CONTROL_PORT = 10001
 MESSAGE_PORT = 10002
 DATA_PORT = 10003
+PREVIEW_PORT = 10004
 
 STARTUP_TIMEOUT = 30.0      # camera setup, plus a bind retry or two
 SHUTDOWN_TIMEOUT = 15.0
@@ -1207,10 +1217,322 @@ def run_drain(binary: Path, log_dir: Path) -> list[Result]:
     return drain_on_ctrl_c_check(binary, log_dir)
 
 
+# Preview: switching modes, and the preview's frames
+
+
+PREVIEW_MIN_FPS = 36.0      # the camera runs the preview at 40 fps
+PREVIEW_SWITCHES = 5
+
+
+def open_viewer(client_id: int = 0x9E71E) -> socket.socket:
+    sock = connect(HOST, PREVIEW_PORT, Role.PREVIEW, client_id, REPLY_TIMEOUT)
+    sock.settimeout(FRAME_TIMEOUT)
+
+    return sock
+
+
+def preview_problem(header: PreviewHeader, jpeg: bytes) -> str:
+    """What is wrong with a preview frame, or an empty string."""
+
+    if header.pixel_format != JPEG_FOURCC or (header.width, header.height) != (640, 480):
+        return f"a {header.width}x{header.height} frame in {fourcc_text(header.pixel_format)}, not 640x480 JPEG"
+
+    try:
+        size = jpeg_size(jpeg)
+
+    except WireError as error:
+        return str(error)
+
+    if size != (640, 480):
+        return f"the JPEG is {size[0]}x{size[1]}"
+
+    return ""
+
+
+def preview_with(viewer: socket.socket, exposure_us: int, gain: float, seconds: float) -> PreviewHeader | None:
+    """Read preview frames until one is taken with about these settings (allowing for rounding), or the time is up.
+    Frames already waiting in the connection come first."""
+
+    deadline = time.monotonic() + seconds
+
+    while time.monotonic() < deadline:
+        header, _ = read_preview(viewer)
+
+        if abs(header.exposure - exposure_us) <= max(400, exposure_us // 50) and abs(header.analogue_gain - gain) <= 0.1:
+            return header
+
+    return None
+
+
+def preview_mode(session: Session) -> str:
+    return session.status().get("mode", "")
+
+
+def refused_while_held_check(session: Session) -> Result:
+    """With a raw frame not yet acknowledged, PREVIEW_START is refused, and the frame is still delivered."""
+
+    name = "preview 1 the preview is refused while a raw frame is held, and the frame still arrives"
+
+    reply = session.capture(901)
+
+    if reply.status != Status.OK:
+        return Result(name, False, f"capture refused: {reply.text}")
+
+    header, _ = session.receive_frame(acknowledge=False)
+    refused = session.preview_start()
+
+    data_socket(session).sendall(ACK)
+    session.messages.wait_for_event(Event.FRAME_DELIVERED, header.frame_seq, REPLY_TIMEOUT)
+
+    if refused.status != Status.ERROR or "not yet delivered" not in refused.text:
+        return Result(name, False, f"PREVIEW_START with a frame held: {refused.status.name} {refused.text!r}")
+
+    if preview_mode(session) != "capture":
+        return Result(name, False, "the mode changed on a refused PREVIEW_START")
+
+    return Result(name, True, f"refused: {refused.text!r}; frame {header.frame_seq} delivered afterwards")
+
+
+def preview_runs_check(session: Session) -> Result:
+    """PREVIEW_START: the reply, then PREVIEW_STARTED; whole 640x480 JPEGs at the camera's rate; STATUS says so;
+    captures refused."""
+
+    name = "preview 2 the preview starts, and sends whole 640x480 JPEGs at 40 fps"
+
+    viewer = open_viewer()
+
+    try:
+        started = time.monotonic()
+        reply = session.preview_start()
+        switch = time.monotonic() - started
+
+        if reply.status != Status.OK:
+            return Result(name, False, f"PREVIEW_START: {reply.text!r}")
+
+        session.messages.wait_for_event(Event.PREVIEW_STARTED, seconds=REPLY_TIMEOUT)
+
+        # A second of frames first, so nothing left waiting in the connection is counted.
+        settle_end = time.monotonic() + 1.0
+
+        while time.monotonic() < settle_end:
+            read_preview(viewer)
+
+        count = 0
+        sizes: list[int] = []
+        seqs: list[int] = []
+        window_end = time.monotonic() + 3.0
+
+        while time.monotonic() < window_end:
+            header, jpeg = read_preview(viewer)
+            problem = preview_problem(header, jpeg)
+
+            if problem:
+                return Result(name, False, problem)
+
+            count += 1
+            sizes.append(len(jpeg))
+            seqs.append(header.preview_seq)
+
+        received_fps = count / 3.0
+
+        if any(a >= b for a, b in zip(seqs, seqs[1:])):
+            return Result(name, False, "preview_seq doesn't only go up")
+
+        status = session.status()
+        camera_fps = float(status.get("preview_fps", "0"))
+
+        if status.get("mode") != "preview" or status.get("buffers_total") != "0":
+            return Result(name, False, f"STATUS mode {status.get('mode')!r}, buffers_total {status.get('buffers_total')!r}")
+
+        if status.get("preview_clients") != "1":
+            return Result(name, False, f"STATUS preview_clients {status.get('preview_clients')!r}")
+
+        refused = session.capture(902)
+
+        if refused.status != Status.ERROR or refused.text != "Capture refused: preview running":
+            return Result(name, False, f"capture while previewing: {refused.status.name} {refused.text!r}")
+
+        detail = (f"switched in {switch:.2f} s; camera {camera_fps:.1f} fps, received {received_fps:.1f} fps; "
+                  f"JPEG {min(sizes) / 1024:.1f} to {max(sizes) / 1024:.1f} KB")
+
+        if camera_fps < PREVIEW_MIN_FPS or received_fps < PREVIEW_MIN_FPS:
+            return Result(name, False, f"below {PREVIEW_MIN_FPS:.0f} fps: {detail}")
+
+        return Result(name, True, detail)
+
+    finally:
+        viewer.close()
+
+
+def preview_settings_check(session: Session) -> Result:
+    """In preview mode, 100 ms at gain 2 is taken at the preview's longest exposure and a gain about 4 times higher;
+    20 ms at gain 2 as it is."""
+
+    name = "preview 3 the preview takes long exposures at its frame period, with the gain raised to make up"
+
+    if preview_mode(session) != "preview":
+        reply = session.preview_start()
+
+        if reply.status != Status.OK:
+            return Result(name, False, f"PREVIEW_START: {reply.text!r}")
+
+    viewer = open_viewer()
+
+    try:
+        session.set_exposure(100_000)
+        session.set_gain(2.0)
+
+        cut = preview_with(viewer, 25_000, 8.0, 5.0)
+
+        session.set_exposure(20_000)
+        session.set_gain(2.0)
+
+        plain = preview_with(viewer, 20_000, 2.0, 5.0)
+
+        if cut is None:
+            return Result(name, False, "no preview frame at about 25000 us, gain 8 within 5 s of asking for 100 ms, gain 2")
+
+        if plain is None:
+            return Result(name, False, "no preview frame at about 20000 us, gain 2 within 5 s of asking for it")
+
+        return Result(name, True, f"100 ms x 2 taken at {cut.exposure} us x {cut.analogue_gain:.2f}; "
+                                  f"20 ms x 2 at {plain.exposure} us x {plain.analogue_gain:.2f}")
+
+    finally:
+        restore_settings(session)
+        viewer.close()
+
+
+def preview_stops_check(session: Session) -> Result:
+    """PREVIEW_STOP: the reply, then PREVIEW_STOPPED; no more preview frames; a capture works, with its settings."""
+
+    name = "preview 4 the preview stops, frames stop, and captures work again with their settings"
+
+    if preview_mode(session) != "preview":
+        reply = session.preview_start()
+
+        if reply.status != Status.OK:
+            return Result(name, False, f"PREVIEW_START: {reply.text!r}")
+
+    viewer = open_viewer()
+
+    try:
+        session.set_exposure(12_345)
+        session.set_gain(1.5)
+
+        started = time.monotonic()
+        reply = session.preview_stop()
+        switch = time.monotonic() - started
+
+        if reply.status != Status.OK:
+            return Result(name, False, f"PREVIEW_STOP: {reply.text!r}")
+
+        session.messages.wait_for_event(Event.PREVIEW_STOPPED, seconds=REPLY_TIMEOUT)
+
+        # Whatever was already on its way, then nothing.
+        viewer.settimeout(1.0)
+
+        try:
+            while True:
+                read_preview(viewer)
+
+        except socket.timeout:
+            pass
+
+        viewer.settimeout(2.0)
+
+        try:
+            read_preview(viewer)
+            return Result(name, False, "preview frames still arrive after PREVIEW_STOP")
+
+        except socket.timeout:
+            pass
+
+        capture = session.capture(903)
+
+        if capture.status != Status.OK:
+            return Result(name, False, f"capture after stopping: {capture.text!r}")
+
+        header = receive_image(session, 903)
+
+        if header.status != FrameStatus.OK or not has_settings(header, 12_345, 1.5):
+            return Result(name, False, f"capture after stopping: status {header.status.name}, taken with "
+                                       f"{header.exposure} us / {header.analogue_gain:.2f}, not 12345 us / 1.50")
+
+        return Result(name, True, f"switched back in {switch:.2f} s; capture taken with {header.exposure} us / "
+                                  f"{header.analogue_gain:.2f}")
+
+    finally:
+        restore_settings(session)
+        viewer.close()
+
+
+def preview_switches_check(session: Session) -> Result:
+    """Switch to the preview and back several times, with a preview frame and a capture each time: every switch
+    works, and every raw buffer is free at the end."""
+
+    name = f"preview 5 switching to the preview and back {PREVIEW_SWITCHES} times leaves everything working"
+
+    viewer = open_viewer()
+
+    try:
+        for switch in range(1, PREVIEW_SWITCHES + 1):
+            reply = session.preview_start()
+
+            if reply.status != Status.OK:
+                return Result(name, False, f"switch {switch}: PREVIEW_START: {reply.text!r}")
+
+            header, jpeg = read_preview(viewer)
+            problem = preview_problem(header, jpeg)
+
+            if problem:
+                return Result(name, False, f"switch {switch}: {problem}")
+
+            reply = session.preview_stop()
+
+            if reply.status != Status.OK:
+                return Result(name, False, f"switch {switch}: PREVIEW_STOP: {reply.text!r}")
+
+            capture = session.capture(910 + switch)
+
+            if capture.status != Status.OK:
+                return Result(name, False, f"switch {switch}: capture refused: {capture.text!r}")
+
+            if receive_image(session, 910 + switch).status != FrameStatus.OK:
+                return Result(name, False, f"switch {switch}: the capture failed")
+
+        counts = buffer_counts(session)
+
+        if counts.free != counts.total or counts.total == 0:
+            return Result(name, False, f"buffers afterwards: {counts}")
+
+        return Result(name, True, f"{PREVIEW_SWITCHES} switches each way; all {counts.total} buffers free")
+
+    finally:
+        viewer.close()
+
+
+def recover_preview(session: Session) -> None:
+    """Back to capture mode, with nothing held, after a check that may have failed part way."""
+
+    if preview_mode(session) == "preview":
+        session.preview_stop()
+
+    recover(session)
+
+
+def run_preview(binary: Path, log_dir: Path) -> list[Result]:
+    return run_one_server("preview", binary, log_dir / "pi_check_preview.log",
+                          [refused_while_held_check, preview_runs_check, preview_settings_check, preview_stops_check,
+                           preview_switches_check],
+                          recover_preview)
+
+
+
 # Every group of checks, in the order "all" runs them.
 GROUPS: dict[str, Callable[[Path, Path], list[Result]]] = {
     "lifecycle": run_lifecycle, "connections": run_connections, "buffers": run_buffers, "camera": run_camera,
-    "protocol": run_protocol, "settling": run_settling, "drain": run_drain,
+    "protocol": run_protocol, "settling": run_settling, "preview": run_preview, "drain": run_drain,
 }
 
 
@@ -1229,7 +1551,7 @@ def main() -> int:
         print(f"No server binary at {args.server}. Build it first.")
         return 2
 
-    busy = [port for port in (CONTROL_PORT, MESSAGE_PORT, DATA_PORT) if port_in_use(port)]
+    busy = [port for port in (CONTROL_PORT, MESSAGE_PORT, DATA_PORT, PREVIEW_PORT) if port_in_use(port)]
     if busy:
         print(f"Something is already listening on port(s) {busy}. Stop any running server first.")
         return 2

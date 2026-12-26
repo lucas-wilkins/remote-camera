@@ -837,6 +837,11 @@ public:
     void setCaptureCallback(std::function<CaptureResult(uint64_t)> callback);
     void setExposureCallback(std::function<std::string(int64_t)> callback);
     void setGainCallback(std::function<std::string(float)> callback);
+
+    // PREVIEW_START and PREVIEW_STOP: the text of the OK reply, once the switch is done; throw to refuse.
+    void setPreviewStartCallback(std::function<std::string()> callback);
+    void setPreviewStopCallback(std::function<std::string()> callback);
+
     void setResponseCallback(std::function<void(const protocol::Message&)> callback);
 
 private:
@@ -870,6 +875,16 @@ private:
         return std::string("No gain callback set");
     };
 
+    std::function<std::string()> previewStartCallback_ = []() -> std::string
+    {
+        throw std::runtime_error("No preview start callback set");
+    };
+
+    std::function<std::string()> previewStopCallback_ = []() -> std::string
+    {
+        throw std::runtime_error("No preview stop callback set");
+    };
+
     std::function<void(const protocol::Message&)> responseCallback_ = [](const protocol::Message&) {};
 };
 
@@ -898,6 +913,16 @@ inline void ControlServer::setExposureCallback(std::function<std::string(int64_t
 inline void ControlServer::setGainCallback(std::function<std::string(float)> callback)
 {
     gainCallback_ = std::move(callback);
+}
+
+inline void ControlServer::setPreviewStartCallback(std::function<std::string()> callback)
+{
+    previewStartCallback_ = std::move(callback);
+}
+
+inline void ControlServer::setPreviewStopCallback(std::function<std::string()> callback)
+{
+    previewStopCallback_ = std::move(callback);
 }
 
 inline void ControlServer::setResponseCallback(std::function<void(const protocol::Message&)> callback)
@@ -1071,6 +1096,20 @@ inline protocol::Message ControlServer::reply(const protocol::ControlHeader& hea
         runInto(message, "SET_GAIN", [&] { return gainCallback_(gain); });
         return message;
     }
+
+    case static_cast<uint8_t>(ControlType::PreviewStart):
+        if (!payload.empty())
+            return refuse(std::format("PREVIEW_START takes no payload, got {} bytes", payload.size()));
+
+        runInto(message, "PREVIEW_START", [&] { return previewStartCallback_(); });
+        return message;
+
+    case static_cast<uint8_t>(ControlType::PreviewStop):
+        if (!payload.empty())
+            return refuse(std::format("PREVIEW_STOP takes no payload, got {} bytes", payload.size()));
+
+        runInto(message, "PREVIEW_STOP", [&] { return previewStopCallback_(); });
+        return message;
 
     default:
         return refuse(std::format("unknown command type {}", header.type));
@@ -1306,9 +1345,9 @@ public:
 
     size_t clientCount() const;
 
-    // Set before start(). Called on the worker thread for each new client; what it returns is the new
-    // client's first message. It must not wait for a thread that may be calling send().
-    void setGreeting(std::function<protocol::Message()> greeting);
+    // Set before start(). Called on the worker thread for each new client; what it returns are the new
+    // client's first messages, in order. It must not wait for a thread that may be calling send().
+    void setGreeting(std::function<std::vector<protocol::Message>()> greeting);
 
 private:
 
@@ -1336,11 +1375,11 @@ private:
     std::vector<Client> clients_;   // oldest first. Fds are only used by the worker thread.
     std::atomic<size_t> clientCount_{0};
 
-    std::function<protocol::Message()> greeting_ = [] { return protocol::Message{}; };
+    std::function<std::vector<protocol::Message>()> greeting_ = [] { return std::vector<protocol::Message>{protocol::Message{}}; };
 };
 
 
-inline void MessageServer::setGreeting(std::function<protocol::Message()> greeting)
+inline void MessageServer::setGreeting(std::function<std::vector<protocol::Message>()> greeting)
 {
     greeting_ = std::move(greeting);
 }
@@ -1499,11 +1538,12 @@ inline void MessageServer::addClient(const NewClient& client)
 {
     // Before taking the lock: the greeting may need a lock of its own that another thread holds while
     // it calls send().
-    std::string greeting;
+    std::vector<std::string> greeting;
 
     try
     {
-        greeting = protocol::encodeMessage(greeting_());
+        for (const protocol::Message& message : greeting_())
+            greeting.push_back(protocol::encodeMessage(message));
     }
     catch (...)
     {
@@ -1527,10 +1567,12 @@ inline void MessageServer::addClient(const NewClient& client)
 
     clients_.push_back(Client{client.fd, client.clientId});
 
-    // Its first message: sent before anything queued from now on.
+    // Its first messages: sent before anything queued from now on.
     if (!greeting.empty())
     {
-        clients_.back().queue.push_back(std::move(greeting));
+        for (std::string& message : greeting)
+            clients_.back().queue.push_back(std::move(message));
+
         clients_.back().lastProgress = std::chrono::steady_clock::now();
     }
 

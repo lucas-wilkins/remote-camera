@@ -163,6 +163,47 @@ TEST(control_server_gain_is_checked_then_passed_on)
 }
 
 
+TEST(control_server_preview_commands_run_their_callbacks)
+{
+    Replies replies;
+    int starts = 0;
+    int stops = 0;
+
+    ControlServer server(free_port());
+    replies.attach(server);
+    server.setPreviewStartCallback([&] { starts++; return std::string("Preview started"); });
+    server.setPreviewStopCallback([&]() -> std::string { stops++; throw std::runtime_error("no camera"); });
+    server.start();
+
+    Client client;
+    client.connect_as(server.getPort(), Role::Control, CLIENT);
+
+    client.send(control_frame(protocol::ControlType::PreviewStart, 1));
+    const protocol::Message started = replies.next();
+
+    CHECK_EQ(status_of(started), OK);
+    CHECK_EQ(started.text, std::string("Preview started"));
+    CHECK_EQ(started.request_id, uint32_t{1});
+
+    // A callback that throws: an ERROR reply with its reason.
+    client.send(control_frame(protocol::ControlType::PreviewStop, 2));
+    const protocol::Message stopped = replies.next();
+
+    CHECK_EQ(status_of(stopped), ERROR);
+    CHECK_EQ(stopped.text, std::string("no camera"));
+
+    // Neither takes a payload: refused without calling back.
+    client.send(control_frame(protocol::ControlType::PreviewStart, 3, "x"));
+    CHECK_EQ(status_of(replies.next()), ERROR);
+
+    client.send(control_frame(protocol::ControlType::PreviewStop, 4, "x"));
+    CHECK_EQ(status_of(replies.next()), ERROR);
+
+    CHECK_EQ(starts, 1);
+    CHECK_EQ(stops, 1);
+}
+
+
 TEST(control_server_callback_throws_gives_error_reply)
 {
     Replies replies;
