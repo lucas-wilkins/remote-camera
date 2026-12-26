@@ -2,7 +2,9 @@
 // A simulated camera, for running the whole server on the PC (server_sim).
 //
 // Each queued buffer is filled after its exposure time with a known pattern: the frame's image_id as
-// 8 little-endian bytes, then byte i of the frame holds (i & 0xff). It can be told to fail in the ways
+// 8 little-endian bytes, then byte i of the frame holds (i & 0xff). As on the Pi, a new exposure or gain
+// reaches the sensor a couple of frames after it was asked for: frame N is taken with the settings of
+// the request queued settingsDelay frames before it. It can be told to fail in the ways
 // a real camera does, so the server's handling of them can be tested.
 //
 
@@ -36,6 +38,7 @@ struct SimOptions
     int failEvery = 0;            // every Nth frame (counted from 1, after startup) has an error; 0 for none
     int disconnectAfter = 0;      // the camera disconnects after N frames in total; 0 for never. As with
                                   // libcamera, buffers still queued then never come back
+    int settingsDelay = 2;        // frames before a request's exposure and gain take effect
 };
 
 
@@ -74,6 +77,11 @@ private:
     int opens_ = 0;
     int framesSinceOpen_ = 0;
     int framesTotal_ = 0;
+
+    // The camera thread: the settings of the last settingsDelay requests, oldest first, and what the
+    // sensor runs at now.
+    std::deque<FrameSettings> requested_;
+    FrameSettings sensor_;
 
     std::vector<std::vector<std::byte>> memory_;
     std::vector<std::vector<std::span<const std::byte>>> planes_;

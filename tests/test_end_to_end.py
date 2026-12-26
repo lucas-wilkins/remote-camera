@@ -4,8 +4,9 @@ On the Raspberry Pi these run against the real server and camera (./run_end_to_e
 server_sim in WSL (py -3.13 -m pytest tests). Each test starts its own server.
 
 They check what a user of the API relies on: frames arrive whole, once each, in capture order, with the settings
-they were taken with; replies and events reach message clients; frames are held, not lost, while no data client is
-connected; and the clients carry on after the server restarts.
+asked for (the server takes throwaway frames while a new exposure or gain reaches the sensor); replies and events
+reach message clients; frames are held, not lost, while no data client is connected; and the clients carry on after
+the server restarts.
 """
 
 from __future__ import annotations
@@ -21,9 +22,9 @@ from client_api import (CLOSED, CommandError, ConnectionEvent, ControlClient, Da
 from client_api.transport import ConnectionConfig
 from conftest import TIMEOUT, Closeable, Collected, ServerProcess, eventually, status, wait_for_camera
 
-# Frames a new exposure or gain may take to come into effect: libcamera's exposureDelay and gainDelay for the
-# imx477 (protocol.md §6). Frames before then carry the old values, and it is up to the client to use them or not.
-SETTLE_FRAMES = 2
+# Long enough that the server's throwaway frames are still in the camera when the next command arrives.
+LONG_EXPOSURE_US = 300_000
+SETTLING_TIMEOUT = 10.0
 
 
 def capture(control: ControlClient, image_id: int) -> Message:
@@ -62,6 +63,24 @@ def all_buffers_free(control: ControlClient) -> bool:
     return values["buffers_free"] == values["buffers_total"]
 
 
+def settling(control: ControlClient) -> int:
+    """How many buffers are lent for throwaway frames, from STATUS."""
+
+    return int(status(control)["settling"])
+
+
+def has_settings(frame: Frame, exposure_us: int, gain: float) -> bool:
+    """The frame was taken with these settings. The sensor rounds the exposure to whole lines and the gain to its
+    own steps."""
+
+    return abs(frame.exposure - exposure_us) <= max(200, exposure_us // 50) and abs(frame.gain - gain) <= 0.1
+
+
+def set_settings(control: ControlClient, exposure_us: int, gain: float) -> None:
+    assert control.set_exposure(exposure_us).result(TIMEOUT).status == MessageStatus.OK
+    assert control.set_gain(gain).result(TIMEOUT).status == MessageStatus.OK
+
+
 def test_status_reports_the_camera_and_buffers(control: ControlClient, data: DataClient) -> None:
     values = status(control)
 
@@ -85,29 +104,84 @@ def test_remote_camera_captures_and_receives_frames(config: ConnectionConfig) ->
             assert frame.attempt == 0
 
 
-def test_frames_carry_the_settings_they_were_taken_with(control: ControlClient, data: DataClient) -> None:
-    for exposure_us, gain in ((5_000, 1.0), (20_000, 2.5)):
-        assert control.set_exposure(exposure_us).result(TIMEOUT).status == MessageStatus.OK
-        assert control.set_gain(gain).result(TIMEOUT).status == MessageStatus.OK
+def test_a_capture_straight_after_a_settings_change_has_the_new_settings(control: ControlClient,
+                                                                         data: DataClient) -> None:
+    for image_id, (exposure_us, gain) in enumerate(((5_000, 1.0), (20_000, 2.5), (8_000, 4.0)), start=1):
+        set_settings(control, exposure_us, gain)
 
-        # The sensor rounds the exposure to whole lines and the gain to its own steps.
-        def has_new_settings(frame: Frame) -> bool:
-            return abs(frame.exposure - exposure_us) <= max(200, exposure_us // 50) and abs(frame.gain - gain) <= 0.1
+        reply = capture(control, image_id)
+        frame = data.wait_for_frame(timeout=TIMEOUT)
 
-        # The first frame with the new settings comes within SETTLE_FRAMES frames of the change.
-        taken: list[Frame] = []
+        check_frame(frame, reply)
+        assert has_settings(frame, exposure_us, gain), \
+            f"asked for {exposure_us} us at gain {gain}, taken with {frame.exposure} us at gain {frame.gain:.2f}"
 
-        for attempt in range(1 + SETTLE_FRAMES):
-            reply = capture(control, exposure_us + attempt)
-            taken.append(data.wait_for_frame(timeout=TIMEOUT))
 
-            check_frame(taken[-1], reply)
+def test_a_capture_while_settling_holds_the_only_free_buffer_is_accepted(
+        control: ControlClient, new_data_client: Callable[[], DataClient]) -> None:
 
-            if has_new_settings(taken[-1]):
-                break
+    # The sensor at a long exposure, so the throwaway frames below take a while.
+    set_settings(control, LONG_EXPOSURE_US, 2.0)
+    assert eventually(lambda: settling(control) == 0, SETTLING_TIMEOUT)
 
-        seen = [(frame.exposure, round(frame.gain, 2)) for frame in taken]
-        assert has_new_settings(taken[-1]), f"asked for {exposure_us} us at gain {gain}, frames were taken with {seen}"
+    # Every buffer but one holds a frame no data client has taken.
+    total = buffers_total(control)
+    replies = [capture(control, image_id) for image_id in range(600, 600 + total - 1)]
+
+    # The throwaway frames start at once, on the one free buffer; a capture sent meanwhile waits, and isn't refused.
+    set_settings(control, 5_000, 2.0)
+    assert settling(control) == 1
+
+    replies.append(capture(control, 699))
+
+    data = new_data_client()
+    frames = [data.wait_for_frame(timeout=TIMEOUT) for _ in replies]
+
+    for frame, reply in zip(frames, replies):
+        check_frame(frame, reply)
+
+    assert has_settings(frames[-1], 5_000, 2.0)
+    assert eventually(lambda: all_buffers_free(control))
+
+
+def test_with_every_buffer_held_settling_waits_for_a_delivery(control: ControlClient,
+                                                               new_data_client: Callable[[], DataClient]) -> None:
+    total = buffers_total(control)
+    replies = [capture(control, image_id) for image_id in range(700, 700 + total)]
+
+    # No buffer can be lent, so settling waits, and captures are still refused for want of buffers.
+    set_settings(control, 7_000, 2.0)
+    assert settling(control) == 0
+
+    with pytest.raises(CommandError, match="buffers in use"):
+        control.capture(798).result(TIMEOUT)
+
+    # The held frames keep the settings they were captured with; the next capture has the new ones.
+    data = new_data_client()
+
+    for reply in replies:
+        frame = data.wait_for_frame(timeout=TIMEOUT)
+
+        check_frame(frame, reply)
+        assert has_settings(frame, 10_000, 2.0)
+
+    reply = capture(control, 799)
+    frame = data.wait_for_frame(timeout=TIMEOUT)
+
+    check_frame(frame, reply)
+    assert has_settings(frame, 7_000, 2.0)
+
+
+def test_setting_a_value_it_already_has_takes_no_throwaway_frames(control: ControlClient) -> None:
+    set_settings(control, LONG_EXPOSURE_US, 2.0)
+    assert eventually(lambda: settling(control) == 0, SETTLING_TIMEOUT)
+
+    # The same value: nothing to settle. A new one: throwaway frames, still running at the long exposure.
+    assert control.set_exposure(LONG_EXPOSURE_US).result(TIMEOUT).status == MessageStatus.OK
+    assert settling(control) == 0
+
+    assert control.set_exposure(LONG_EXPOSURE_US - 50_000).result(TIMEOUT).status == MessageStatus.OK
+    assert settling(control) > 0
 
 
 def test_bad_settings_are_refused_before_they_are_sent(control: ControlClient) -> None:

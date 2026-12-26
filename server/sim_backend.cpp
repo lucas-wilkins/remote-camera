@@ -34,6 +34,10 @@ std::string SimBackend::open()
 
     framesSinceOpen_ = 0;
 
+    // A new open: the sensor takes the first request's settings at once.
+    requested_.clear();
+    sensor_ = FrameSettings{};
+
     {
         std::lock_guard lock(mutex_);
 
@@ -161,8 +165,20 @@ void SimBackend::run()
             queue_.pop_front();
         }
 
+        // The settings the sensor actually runs at: those asked for settingsDelay frames ago.
+        if (framesSinceOpen_ == 0)
+            sensor_ = next.settings;
+
+        requested_.push_back(next.settings);
+
+        if (requested_.size() > static_cast<size_t>(std::max(options_.settingsDelay, 0)))
+        {
+            sensor_ = requested_.front();
+            requested_.pop_front();
+        }
+
         // The exposure.
-        std::this_thread::sleep_for(std::chrono::microseconds(std::max<int64_t>(next.settings.exposureUs, 0)));
+        std::this_thread::sleep_for(std::chrono::microseconds(std::max<int64_t>(sensor_.exposureUs, 0)));
 
         framesSinceOpen_++;
         framesTotal_++;
@@ -182,9 +198,9 @@ void SimBackend::run()
         fill(next.buffer, next.settings.image_id);
 
         completion.info.bytesused = static_cast<uint32_t>(options_.frameBytes);
-        completion.info.exposure = next.settings.exposureUs;
-        completion.info.gain = next.settings.gain;
-        completion.info.frameDuration = next.settings.exposureUs;
+        completion.info.exposure = sensor_.exposureUs;
+        completion.info.gain = sensor_.gain;
+        completion.info.frameDuration = sensor_.exposureUs;
         completion.info.timestamp = static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::system_clock::now().time_since_epoch()).count());

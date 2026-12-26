@@ -221,9 +221,9 @@ Every message client receives the reply; `client_id` and `request_id` tell the c
 | Command | `OK` reply | `ERROR` reply when |
 |---|---|---|
 | `STATUS` | the status text (§4.5) | never, unless the server has an internal error |
-| `CAPTURE` | the frame is queued on the camera. If no data client is connected the text says the frame will be held | no camera; all buffers in use; draining for shutdown; the camera refused the request |
-| `SET_EXPOSURE` | the new value, applied to later captures | out of range |
-| `SET_GAIN` | the new value, applied to later captures | not finite, or ≤ 0 |
+| `CAPTURE` | the frame is accepted: queued on the camera, or, while the server is settling after a settings change (§6.5), waiting to be queued straight after its throwaway frames. If no data client is connected the text says the frame will be held | no camera; all buffers in use (every buffer holds a frame not yet delivered, or is promised to an earlier capture); draining for shutdown; the camera refused the request |
+| `SET_EXPOSURE` | the new value, applied to later captures; if it changed, settling starts (§6.5) | out of range |
+| `SET_GAIN` | the new value, applied to later captures; if it changed, settling starts (§6.5) | not finite, or ≤ 0 |
 
 **Ordering guarantee:** the `OK` reply to a `CAPTURE` is always sent before any `FRAME_*` event about that frame. The reply gives the control client the `frame_seq` that later events carry.
 
@@ -241,11 +241,14 @@ capturing: 1
 ready: 0
 in_flight: 1
 data_client: connected
+settling: 0
+waiting: 0
 ```
 
 - `camera` is `available` or `unavailable`.
 - `data_client` is `connected` or `disconnected`.
-- `capturing + ready + in_flight + buffers_free = buffers_total`.
+- `settling` is the number of buffers lent to throwaway frames (§6.5); `waiting` is the number of accepted captures not yet given a buffer.
+- `capturing + ready + in_flight + buffers_free + settling = buffers_total`.
 - The server may add new keys at the end in later versions. Clients ignore keys they don't know.
 
 ## 5. Message port
@@ -333,7 +336,7 @@ The client sends nothing after `Hello`. Any byte it sends is a protocol error an
 
 Python: `"<IQQBHQIqqfIIIIQ"`. C++: `static_assert(sizeof(ImageDataHeader) == 79)`.
 
-**`exposure` and `analogue_gain` are what the frame was actually taken with, not what was asked for.** In libcamera a new exposure or gain takes effect a few frames after it is requested: for the imx477, 2 frames for each (`exposureDelay` and `gainDelay` in libcamera's `camera_sensor_properties.cpp`). The camera only runs while captures are waiting, so the first frames captured after `SET_EXPOSURE` or `SET_GAIN` may still have the old values. The server never hides or drops such frames: it sends every frame with the values libcamera reports for it, and it is up to the client to decide whether to use a frame whose settings differ from those requested. Tests that check the settings allow for this by capturing up to 2 extra frames after a change.
+**`exposure` and `analogue_gain` are what the frame was actually taken with, as libcamera reports them.** In libcamera a new exposure or gain takes effect a few frames after it is requested: for the imx477, 2 frames for each (`exposureDelay` and `gainDelay` in libcamera's `camera_sensor_properties.cpp`). The server takes throwaway frames to cover this (§6.5), so a capture comes out with the settings in force when its `CAPTURE` arrived. The header still reports the actual values, so a client can check; the sensor rounds the exposure to whole lines and the gain to its own steps.
 
 ```cpp
 #pragma pack(push, 1)
@@ -400,6 +403,16 @@ One data connection at a time, after a successful handshake.
 5. If `frame_seq` has already been received, this is a resend whose earlier acknowledgement was lost: acknowledge it and discard the copy.
 6. Keep frames you didn't ask for, such as ones captured before the client restarted. Don't use `image_id` to detect duplicates: it may legitimately repeat.
 7. Turn on `TCP_NODELAY`, so acknowledgements go out at once.
+
+### 6.5 Settling after a settings change
+
+A new exposure or gain takes 2 frames to reach the imx477 (§6.1). So that captures come out with the settings asked for, the server takes throwaway frames first. Nothing about them goes on the wire: they are never sent, never reported, and have no `frame_seq`. A client only sees their effect on timing and in `STATUS`.
+
+- **When:** as soon as `SET_EXPOSURE` or `SET_GAIN` changes a value, the server takes 2 throwaway frames with the new settings. Setting a value to what it already is takes none. Another change while they run starts the 2 again. After the camera opens, its warm-up frames count towards the 2.
+- **Buffers:** throwaway frames use buffers lent from the free ones, and need only one (reused if it's the only one free). A buffer holding a frame not yet delivered is never used. If none is free, settling waits for the first buffer to be delivered and uses it before anything else does. `STATUS` shows lent buffers as `settling`.
+- **Captures meanwhile:** a `CAPTURE` that arrives while settling is accepted, given its `frame_seq` and replied to as usual, and waits (`STATUS` `waiting`) until the throwaway frames have gone to the camera. Its wait is bounded by those frames, never by the network. A buffer lent to a throwaway frame counts as available, since it comes back within a frame or two, so settling never causes a refusal: a capture is refused only when every buffer holds a frame not yet delivered, or is promised to an earlier capture.
+- **Order and settings:** captures are taken in the order their commands arrived, each with the settings in force when its `CAPTURE` arrived. If the settings changed after a capture was accepted but before it went to the camera, the server settles at the capture's settings first.
+- **Cost:** a capture sent within 2 frame periods of a change waits for the throwaway frames: about 0.2 s at full resolution, more with long exposures.
 
 ## 7. Socket options
 

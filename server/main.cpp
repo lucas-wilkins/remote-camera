@@ -165,6 +165,12 @@ private:
  * Buffers are created when the camera opens and freed when it closes: once per run, unless the camera
  * is lost.
  *
+ * Settling: a new exposure or gain takes a couple of frames to reach the sensor. As soon as one changes,
+ * SETTLE_FRAMES throwaway frames are taken with it, on buffers lent from the pool (never one holding a
+ * frame for the client), so that captures come out with the settings they asked for. A capture that
+ * arrives meanwhile is accepted and waits, without a buffer, until the throwaway frames have gone to the
+ * camera; it is refused only if the network hasn't freed enough buffers, as before. See pump().
+ *
  * Every frame's progress and every change in the camera's state is pushed as a message (protocol.md
  * §5.2). A frame's events never overtake the OK reply to its CAPTURE (§4.4): until that reply has been
  * sent, they are held back.
@@ -175,6 +181,9 @@ public:
 
     static constexpr std::chrono::seconds RETRY_INTERVAL{3};
     static constexpr std::chrono::seconds WARM_UP_TIMEOUT{20};
+
+    // Frames for a new exposure or gain to reach the sensor (imx477, protocol.md §6).
+    static constexpr int SETTLE_FRAMES = 2;
 
     Main(int control_port, int message_port, int data_port, std::unique_ptr<CameraBackend> backend)
         : camera(std::move(backend)), frames(std::vector<int>{}, randomStart())
@@ -231,6 +240,10 @@ public:
         {
             frameEvent(MessageStatus::Info, MessageEvent::FrameDelivered, frame,
                 std::format("Frame {} (image ID {}) delivered", frame.frame_seq, frame.image_id));
+
+            // Its buffer is free: settling, or a waiting capture, may be able to go ahead.
+            std::lock_guard lock(settleMutex);
+            pump();
         });
 
         for (TCPServer* server : std::initializer_list<TCPServer*>{controlServer, messageServer, dataServer})
@@ -265,6 +278,11 @@ public:
 
         // No more captures, so nothing new reaches the camera.
         delete controlServer;
+
+        {
+            std::lock_guard lock(settleMutex);
+            cameraUsable = false;
+        }
 
         // Stopping the camera cancels anything still in it; those completions run inside stop(), and
         // they use the pending list and the message server, so both must still exist.
@@ -435,6 +453,7 @@ private:
         case CameraState::Lost:
             if (frames.empty())
             {
+                frames.reclaimLent();
                 camera->close();
                 cameraState = CameraState::Closed;
                 nextAttempt = std::chrono::steady_clock::now();
@@ -492,6 +511,18 @@ private:
         cameraState = CameraState::Open;
         lastOpenError.clear();
 
+        // The warm-up frames carry its settings, so they count towards settling at them. If the settings
+        // have changed since, pump() settles at the new ones.
+        {
+            std::lock_guard lock(settleMutex);
+
+            settledAt = warmUpSettings;
+            settleToQueue = warmUpFrames >= SETTLE_FRAMES ? 0 : SETTLE_FRAMES;
+            cameraUsable = true;
+
+            pump();
+        }
+
         setCameraState(MessageStatus::Info, MessageEvent::CameraAvailable,
             std::format("Camera available: {}", camera->description()));
 
@@ -509,6 +540,15 @@ private:
 
         report(MessageStatus::Error, MessageEvent::CameraUnavailable, text);
         setCameraState(MessageStatus::Error, MessageEvent::CameraUnavailable, text);
+
+        // Nothing more goes to the camera; settling stops. Released before stop(), whose cancelled
+        // completions take it.
+        {
+            std::lock_guard lock(settleMutex);
+
+            cameraUsable = false;
+            settleToQueue = 0;
+        }
 
         // After a disconnect, stop() returns nothing, so frames still in the camera are failed here and
         // sent to the data client as such. Waiting for them would keep the camera's buffers, and the
@@ -529,11 +569,149 @@ private:
         }
 
         dataServer->frameReady();
+
+        // Buffers lent for settling won't come back now. Waiting captures are failed as buffers free up.
+        frames.reclaimLent();
+
+        std::lock_guard lock(settleMutex);
+        pump();
     }
 
     FrameSettings settings(uint64_t image_id) const
     {
         return FrameSettings{exposureTime, analogueGain, image_id};
+    }
+
+    static bool sameSettings(const FrameSettings& a, const FrameSettings& b)
+    {
+        return a.exposureUs == b.exposureUs && a.gain == b.gain;
+    }
+
+    /*
+     * Send whatever can go to the camera next, in order: throwaway frames while settling, then the
+     * Waiting captures, oldest first. Called whenever something changes that could let one go ahead: a
+     * settings change, a capture, a buffer freed by delivery, a throwaway frame back from the camera.
+     * settleMutex held; any thread, including the camera's.
+     *
+     * The settings to settle at are those of the next capture to go, or the current settings if none is
+     * waiting, so a capture always gets the settings in force when its CAPTURE arrived. Once the camera
+     * isn't usable, Waiting captures are failed instead, as buffers free up, so they are still delivered.
+     */
+    void pump()
+    {
+        while (true)
+        {
+
+            const std::optional<PendingFrames<int>::Frame> next = frames.nextWaiting();
+
+            // No camera: nothing is queued. A waiting capture becomes a failed frame once it has a buffer.
+            if (!cameraUsable)
+            {
+                if (!next)
+                    return;
+
+                const std::optional<PendingFrames<int>::Frame> bound = frames.bindNext();
+
+                if (!bound)
+                    return;
+
+                waitingSettings.erase(bound->frame_seq);
+                failFrame(*bound, FrameStatus::Cancelled,
+                    std::format("Frame {} (image ID {}) was lost with the camera; it will be sent with status CANCELLED",
+                        bound->frame_seq, bound->image_id));
+
+                continue;
+            }
+
+            // What the next frame should be taken with. A change starts settling again.
+            const FrameSettings target = next ? waitingSettings.at(next->frame_seq) : settings(0);
+
+            if (!sameSettings(target, settledAt))
+            {
+                settledAt = target;
+                settleToQueue = SETTLE_FRAMES;
+
+                std::cout << std::format("Settling: {} throwaway frame(s) at exposure {} us, gain {}\n",
+                    SETTLE_FRAMES, target.exposureUs, target.gain);
+            }
+
+            // Throwaway frames, on lent buffers.
+            if (settleToQueue > 0)
+            {
+                const std::optional<int> buffer = frames.lend();
+
+                if (!buffer)
+                    return;
+
+                const std::string error = camera->queue(*buffer, settledAt);
+
+                if (!error.empty())
+                {
+                    frames.giveBack(*buffer);
+                    settleToQueue = 0;
+
+                    report(MessageStatus::Error, MessageEvent::None,
+                        std::format("Settling: the camera refused a throwaway frame ({}); captures go ahead unsettled", error));
+
+                    continue;
+                }
+
+                settleToQueue--;
+                continue;
+            }
+
+            // Settled: the oldest waiting capture, once a buffer is free.
+            if (!next)
+                return;
+
+            const std::optional<PendingFrames<int>::Frame> bound = frames.bindNext();
+
+            if (!bound)
+                return;
+
+            FrameSettings frameSettings = waitingSettings.at(bound->frame_seq);
+            frameSettings.image_id = bound->image_id;
+            waitingSettings.erase(bound->frame_seq);
+
+            const std::string error = camera->queue(bound->handle, frameSettings);
+
+            if (!error.empty())
+            {
+                failFrame(*bound, FrameStatus::CameraError,
+                    std::format("Frame {} (image ID {}) could not be queued on the camera ({}); it will be sent with no image",
+                        bound->frame_seq, bound->image_id, error));
+            }
+        }
+    }
+
+    // A Capturing frame that will never come from the camera: it is sent to the data client as failed.
+    void failFrame(const PendingFrames<int>::Frame& frame, FrameStatus status, const std::string& text)
+    {
+        records[frame.handle] = FrameRecord{status, FrameInfo{}};
+        frames.markReady(frame.handle);
+
+        frameEvent(MessageStatus::Error, MessageEvent::FrameFailed, frame, text);
+        dataServer->frameReady();
+    }
+
+    // The camera's thread: a throwaway frame is back, and its buffer free again.
+    void settleCompleted(const Completion& completion)
+    {
+        throwawayFrames++;
+
+        // Cancelled: the camera is stopping, and nothing more goes to it.
+        if (completion.result == FrameResult::Cancelled)
+            return;
+
+        std::lock_guard lock(settleMutex);
+        pump();
+    }
+
+    // A setting has changed: settle at it as soon as possible.
+    void settingsChanged()
+    {
+        std::lock_guard lock(settleMutex);
+        pump();
     }
 
     /*
@@ -558,6 +736,9 @@ private:
             warmUpErrors = 0;
             warmUpCancelled = 0;
             warmUpQueueError.clear();
+
+            warmUpSettings = settings(0);
+            warmUpFrames = 0;
         }
 
         warmingUp = true;
@@ -566,7 +747,7 @@ private:
 
         for (size_t buffer = 0; buffer < camera->bufferCount(); buffer++)
         {
-            const std::string error = camera->queue(static_cast<int>(buffer), settings(0));
+            const std::string error = camera->queue(static_cast<int>(buffer), warmUpSettings);
 
             if (!error.empty())
             {
@@ -618,6 +799,9 @@ private:
     {
         std::lock_guard lock(warmUpMutex);
 
+        if (completion.result != FrameResult::Cancelled)
+            warmUpFrames++;
+
         if (completion.result == FrameResult::Ok)
             warmUpSucceeded = true;
         else
@@ -633,7 +817,7 @@ private:
         // Not yet settled: run this buffer again. Cancelled means the camera is stopping.
         if (!warmUpSucceeded && completion.result != FrameResult::Cancelled)
         {
-            const std::string error = camera->queue(completion.buffer, settings(0));
+            const std::string error = camera->queue(completion.buffer, warmUpSettings);
 
             if (error.empty())
                 return;
@@ -656,6 +840,13 @@ private:
             if (warmingUp)
             {
                 warmUpCompleted(completion);
+                return;
+            }
+
+            // A throwaway frame, from settling: nothing to send.
+            if (frames.giveBack(completion.buffer))
+            {
+                settleCompleted(completion);
                 return;
             }
 
@@ -744,12 +935,16 @@ private:
     std::string exposureCallback(int64_t exposure)
     {
         exposureTime = exposure;
+        settingsChanged();
+
         return std::format("Exposure set to {} us", exposure);
     }
 
     std::string analogueGainCallback(float gain)
     {
         analogueGain = gain;
+        settingsChanged();
+
         return std::format("Gain set to {}", gain);
     }
 
@@ -780,7 +975,9 @@ private:
             "capturing: {}\n"
             "ready: {}\n"
             "in_flight: {}\n"
-            "data_client: {}",
+            "data_client: {}\n"
+            "settling: {}\n"
+            "waiting: {}",
             available ? "available" : "unavailable",
             exposureTime.load(),
             gain,
@@ -789,7 +986,9 @@ private:
             counts.capturing,
             counts.ready,
             counts.inFlight,
-            dataServer->connected() ? "connected" : "disconnected");
+            dataServer->connected() ? "connected" : "disconnected",
+            counts.lent,
+            counts.waiting);
     }
 
     ControlServer::CaptureResult captureCallback(uint64_t image_id)
@@ -804,6 +1003,33 @@ private:
 
         if (cameraState == CameraState::Lost)
             return {false, "Capture refused: the camera was lost"};
+
+        std::lock_guard settle(settleMutex);
+
+        // Settling, or captures already waiting: this one waits behind them, without a buffer yet.
+        // It is refused only if every buffer holds a frame for the client (or is taken by those ahead).
+        const bool settled = settleToQueue == 0 && sameSettings(settings(0), settledAt);
+
+        if (!settled || frames.counts().waiting > 0 || frames.counts().free == 0)
+        {
+            const std::optional<PendingFrames<int>::Frame> waiting = frames.reserve(image_id);
+
+            if (!waiting)
+                return {false, std::format("Capture refused: all {} camera buffers in use", frames.capacity())};
+
+            {
+                std::lock_guard order(eventOrderMutex);
+                awaitingReply.insert(waiting->frame_seq);
+            }
+
+            waitingSettings[waiting->frame_seq] = settings(image_id);
+            pump();
+
+            if (!dataServer->connected())
+                return {true, "Capture requested (no data client connected; the frame will be held)", waiting->frame_seq};
+
+            return {true, "Capture requested", waiting->frame_seq};
+        }
 
         // Taking a free buffer and adding the frame to the pending list is one step.
         const std::optional<PendingFrames<int>::Frame> frame = frames.acquire(image_id);
@@ -851,6 +1077,16 @@ private:
     // Set on the first shutdown signal: no more captures, while what is pending is delivered.
     std::atomic<bool> draining{false};
 
+    // Settling: see pump(). Taken after cameraMutex and before eventOrderMutex, never the other way.
+    // cameraUsable is set while the camera is open and can be given frames; it is only changed with the
+    // lock held, so no frame is queued once it is cleared.
+    std::mutex settleMutex;
+    bool cameraUsable = false;
+    FrameSettings settledAt;                              // what the sensor is, or will be, settled at
+    int settleToQueue = 0;                                // throwaway frames still to go to the camera
+    std::unordered_map<uint64_t, FrameSettings> waitingSettings;   // frame_seq -> the capture's settings
+    std::atomic<uint64_t> throwawayFrames{0};
+
     // The camera's state. open(), stop(), close(), and queue() for captures, happen under cameraMutex.
     std::mutex cameraMutex;
     CameraState cameraState = CameraState::Closed;
@@ -887,6 +1123,10 @@ private:
     size_t warmUpErrors = 0;
     size_t warmUpCancelled = 0;
     std::string warmUpQueueError;
+
+    // The settings every warm-up frame is taken with, and how many came back; settling counts them.
+    FrameSettings warmUpSettings;
+    int warmUpFrames = 0;
 };
 
 
@@ -915,7 +1155,9 @@ int main(int argc, char* argv[])
         ("sim-fail-every", "Every Nth frame after startup has an error (0: none)",
             cxxopts::value<int>()->default_value("0"))
         ("sim-disconnect-after", "Disconnect after N frames in total (0: never)",
-            cxxopts::value<int>()->default_value("0"));
+            cxxopts::value<int>()->default_value("0"))
+        ("sim-settings-delay", "Frames before a new exposure or gain takes effect",
+            cxxopts::value<int>()->default_value("2"));
 #endif
 
     cxxopts::ParseResult result;
@@ -948,6 +1190,7 @@ int main(int argc, char* argv[])
     sim.startupFrames = result["sim-startup-frames"].as<int>();
     sim.failEvery = result["sim-fail-every"].as<int>();
     sim.disconnectAfter = result["sim-disconnect-after"].as<int>();
+    sim.settingsDelay = result["sim-settings-delay"].as<int>();
 
     std::unique_ptr<CameraBackend> backend = std::make_unique<SimBackend>(sim);
 #else

@@ -2,13 +2,21 @@
 // Frame bookkeeping for the data port, free of libcamera (principle 7).
 //
 // A fixed set of handles (in the server, one libcamera::Request per framebuffer) is created once
-// and moves between two places:
+// and moves between three places:
 //  - the free list: idle, owned by the server, ready for the next capture;
-//  - the pending FIFO: a frame in progress, oldest at the front.
+//  - the pending FIFO: a frame in progress, oldest at the front;
+//  - the lent set: lent out for a throwaway frame (settling after a settings change). It never holds
+//    a frame for a client, and comes back with giveBack().
 //
-// A pending frame is Capturing (the camera owns its handle), then Ready (captured, waiting to be
-// sent), then InFlight (being sent; only ever the front, and at most one). Every handle is in exactly
-// one of the two places at all times, and all of it is guarded by one mutex.
+// A pending frame is Waiting (accepted, but not yet given a handle: it waits for the throwaway frames),
+// then Capturing (the camera owns its handle), then Ready (captured, waiting to be sent), then InFlight
+// (being sent; only ever the front, and at most one). Waiting frames are always the newest, at the back,
+// and are given handles oldest first. Every handle is in exactly one of the three places at all times
+// (a Waiting frame has none), and all of it is guarded by one mutex.
+//
+// Admission: a capture is accepted only while there are more free and lent handles than Waiting frames,
+// so every accepted capture has a handle to come. A lent handle counts, since it comes back within a
+// frame or two; a handle holding a frame for the client doesn't.
 //
 
 #ifndef PENDING_FRAMES_H
@@ -31,11 +39,11 @@ class PendingFrames
 {
 public:
 
-    enum class State { Capturing, Ready, InFlight };
+    enum class State { Waiting, Capturing, Ready, InFlight };
 
     struct Frame
     {
-        Handle handle;
+        Handle handle;        // meaningless while Waiting
         uint64_t image_id;    // the client's value, never checked
         uint64_t frame_seq;   // the server's own number for the frame
         State state;
@@ -48,6 +56,8 @@ public:
         size_t ready = 0;
         size_t inFlight = 0;
         size_t free = 0;
+        size_t lent = 0;
+        size_t waiting = 0;
     };
 
     // All handles start free. frame_seq numbers start at firstSeq and go up by one per capture.
@@ -57,8 +67,28 @@ public:
     PendingFrames& operator=(const PendingFrames&) = delete;
 
     // Take a free handle for a new capture and add it to the back as Capturing.
-    // Returns nothing if every handle is in use.
+    // Returns nothing if no handle is free, or if a capture is already Waiting (it must go first).
     std::optional<Frame> acquire(uint64_t image_id);
+
+    // Accept a new capture without a handle yet, at the back as Waiting. Returns nothing if it can't be
+    // admitted (see the top of this file).
+    std::optional<Frame> reserve(uint64_t image_id);
+
+    // The oldest Waiting frame, if there is one.
+    std::optional<Frame> nextWaiting() const;
+
+    // Give the oldest Waiting frame a free handle; it becomes Capturing. Returns it, if both existed.
+    std::optional<Frame> bindNext();
+
+
+    // Lend a free handle out for a throwaway frame. Returns nothing if none is free.
+    std::optional<Handle> lend();
+
+    // A lent handle came back: it is free again. Returns whether it was lent.
+    bool giveBack(Handle handle);
+
+    // Every lent handle is free again: the camera has been stopped, and they will never come back.
+    void reclaimLent();
 
     // The capture could not be started (e.g. the camera refused it): remove it and free its handle.
     // Only a Capturing frame can be abandoned. Returns whether it was found.
@@ -83,7 +113,7 @@ public:
     void resetInFlight();
 
     // Replace every handle, e.g. after the camera was reopened with new buffers. Only while nothing is
-    // pending; returns whether it was done.
+    // pending; returns whether it was done. Lent handles are forgotten.
     bool reset(std::vector<Handle> handles);
 
     Counts counts() const;
@@ -100,12 +130,14 @@ private:
 
     // Lock held.
     typename std::deque<Frame>::iterator find(Handle handle, State state);
+    size_t waitingCount() const;
 
     mutable std::mutex mutex_;
     mutable std::condition_variable emptied_;
 
     std::deque<Frame> pending_;
     std::vector<Handle> free_;
+    std::vector<Handle> lent_;
     size_t capacity_;
     uint64_t nextSeq_;
 };
@@ -124,7 +156,7 @@ std::optional<typename PendingFrames<Handle>::Frame> PendingFrames<Handle>::acqu
 {
     std::lock_guard lock(mutex_);
 
-    if (free_.empty())
+    if (free_.empty() || waitingCount() > 0)
         return std::nullopt;
 
     const Frame frame{free_.back(), image_id, nextSeq_++, State::Capturing};
@@ -133,6 +165,104 @@ std::optional<typename PendingFrames<Handle>::Frame> PendingFrames<Handle>::acqu
     pending_.push_back(frame);
 
     return frame;
+}
+
+
+template <class Handle>
+std::optional<typename PendingFrames<Handle>::Frame> PendingFrames<Handle>::reserve(uint64_t image_id)
+{
+    std::lock_guard lock(mutex_);
+
+    if (free_.size() + lent_.size() <= waitingCount())
+        return std::nullopt;
+
+    const Frame frame{Handle{}, image_id, nextSeq_++, State::Waiting};
+    pending_.push_back(frame);
+
+    return frame;
+}
+
+
+template <class Handle>
+std::optional<typename PendingFrames<Handle>::Frame> PendingFrames<Handle>::nextWaiting() const
+{
+    std::lock_guard lock(mutex_);
+
+    for (const Frame& frame : pending_)
+    {
+        if (frame.state == State::Waiting)
+            return frame;
+    }
+
+    return std::nullopt;
+}
+
+
+template <class Handle>
+std::optional<typename PendingFrames<Handle>::Frame> PendingFrames<Handle>::bindNext()
+{
+    std::lock_guard lock(mutex_);
+
+    if (free_.empty())
+        return std::nullopt;
+
+    const auto it = std::find_if(pending_.begin(), pending_.end(), [](const Frame& frame)
+    {
+        return frame.state == State::Waiting;
+    });
+
+    if (it == pending_.end())
+        return std::nullopt;
+
+    it->handle = free_.back();
+    it->state = State::Capturing;
+    free_.pop_back();
+
+    return *it;
+}
+
+
+template <class Handle>
+std::optional<Handle> PendingFrames<Handle>::lend()
+{
+    std::lock_guard lock(mutex_);
+
+    if (free_.empty())
+        return std::nullopt;
+
+    const Handle handle = free_.back();
+
+    free_.pop_back();
+    lent_.push_back(handle);
+
+    return handle;
+}
+
+
+template <class Handle>
+bool PendingFrames<Handle>::giveBack(Handle handle)
+{
+    std::lock_guard lock(mutex_);
+
+    const auto it = std::find(lent_.begin(), lent_.end(), handle);
+
+    if (it == lent_.end())
+        return false;
+
+    lent_.erase(it);
+    free_.push_back(handle);
+
+    return true;
+}
+
+
+template <class Handle>
+void PendingFrames<Handle>::reclaimLent()
+{
+    std::lock_guard lock(mutex_);
+
+    free_.insert(free_.end(), lent_.begin(), lent_.end());
+    lent_.clear();
 }
 
 
@@ -238,11 +368,13 @@ typename PendingFrames<Handle>::Counts PendingFrames<Handle>::counts() const
 
     Counts counts;
     counts.free = free_.size();
+    counts.lent = lent_.size();
 
     for (const Frame& frame : pending_)
     {
         switch (frame.state)
         {
+        case State::Waiting:   counts.waiting++;   break;
         case State::Capturing: counts.capturing++; break;
         case State::Ready:     counts.ready++;     break;
         case State::InFlight:  counts.inFlight++;  break;
@@ -262,6 +394,7 @@ bool PendingFrames<Handle>::reset(std::vector<Handle> handles)
         return false;
 
     free_ = std::move(handles);
+    lent_.clear();
     capacity_ = free_.size();
 
     return true;
@@ -312,6 +445,16 @@ PendingFrames<Handle>::find(Handle handle, State state)
     {
         return frame.handle == handle && frame.state == state;
     });
+}
+
+
+template <class Handle>
+size_t PendingFrames<Handle>::waitingCount() const
+{
+    return static_cast<size_t>(std::count_if(pending_.begin(), pending_.end(), [](const Frame& frame)
+    {
+        return frame.state == State::Waiting;
+    }));
 }
 
 

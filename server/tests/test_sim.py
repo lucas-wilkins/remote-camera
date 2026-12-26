@@ -195,12 +195,13 @@ def test_disconnect_mid_run(binary: Path, logs: Path) -> None:
     As with libcamera, 22 never comes back: it is failed rather than waited for, and sent as CANCELLED. 21 is
     still delivered once a data client connects; then the camera is released and reopened, and works."""
 
-    sim = Sim(binary, ["--sim-startup-frames", "0", "--sim-disconnect-after", "3"], logs / "test_sim_disconnect.log",
+    sim = Sim(binary, ["--sim-startup-frames", "0", "--sim-disconnect-after", "5"], logs / "test_sim_disconnect.log",
               connect_data=False)
 
     try:
-        # Warm-up uses frames 1 and 2 (one per buffer); capture 21 is frame 3, after which the camera
-        # disconnects. A long exposure keeps 22 queued behind 21, so it is in the camera at that moment.
+        # Warm-up uses frames 1 and 2 (one per buffer); the new exposure's 2 throwaway frames are 3 and 4;
+        # capture 21 is frame 5, after which the camera disconnects. A long exposure keeps 22 queued behind
+        # 21, so it is in the camera at that moment.
         sim.session.wait_open()
         check_ok(sim.session.set_exposure(300_000), "set exposure")
 

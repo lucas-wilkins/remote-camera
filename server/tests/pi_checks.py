@@ -38,8 +38,16 @@ protocol:
   2. A frame received in full but not acknowledged is sent again, whole, after the data client reconnects,
      with the same frame_seq and its attempt count one higher.
   3. Each frame's header describes the image: its size, stride and pixel format (printed, to confirm the
-     camera's format), and the exposure and gain it was taken with. A new exposure or gain takes up to 2
-     frames to come into effect, so up to 2 extra frames are captured until one has the new values.
+     camera's format), and the exposure and gain it was taken with: the new values, on the first frame
+     captured after setting them.
+
+settling (a new exposure or gain takes 2 frames to reach the sensor; the server takes 2 throwaway frames first):
+  1. A capture straight after each of several settings changes has the new exposure and gain.
+  2. A capture sent while the throwaway frames hold the only free buffer is accepted, not refused, and has
+     the new settings.
+  3. With every buffer holding a frame for the client, a settings change waits: nothing is lent, and
+     captures are refused as before. Once the frames are delivered, the next capture has the new settings.
+  4. Setting a value to what it already is takes no throwaway frames; a different value does.
 
 drain (losing nothing across two machines is tests/pi_loss_test.py, run by hand):
   1. Ctrl-C with frames outstanding and a data client connected: the server says it is waiting, delivers them
@@ -81,9 +89,6 @@ SHUTDOWN_TIMEOUT = 15.0
 REPLY_TIMEOUT = 5.0
 FRAME_TIMEOUT = 20.0
 
-# Frames a new exposure or gain may take to come into effect: libcamera's exposureDelay and gainDelay for the
-# imx477 (protocol.md §6). Frames before then carry the old values.
-SETTLE_FRAMES = 2
 SETTLE = 0.5                # time for the server to register a new connection
 
 # Extra command-line arguments for the server, from --server-args.
@@ -893,6 +898,13 @@ def fourcc_text(value: int) -> str:
     return text if text.isprintable() else f"0x{value:08X}"
 
 
+def has_settings(header: ImageHeader, exposure_us: int, gain: float) -> bool:
+    """The frame was taken with these settings, allowing for rounding: the camera sets the exposure in whole
+    lines, and the gain in its own steps."""
+
+    return abs(header.exposure - exposure_us) <= max(200, exposure_us // 50) and abs(header.analogue_gain - gain) <= 0.1
+
+
 def header_describes_frame_check(session: Session) -> Result:
     """The frame header carries the image's layout and the settings it was taken with."""
 
@@ -901,21 +913,8 @@ def header_describes_frame_check(session: Session) -> Result:
     session.set_exposure(12_345)
     session.set_gain(1.5)
 
-    # The rounding allowed: the camera sets the exposure in whole lines, and the gain in its own steps.
-    def has_new_settings(frame: ImageHeader) -> bool:
-        return abs(frame.exposure - 12_345) <= 200 and abs(frame.analogue_gain - 1.5) <= 0.1
-
-    # The new settings may take up to SETTLE_FRAMES frames to come into effect.
-    taken: list[ImageHeader] = []
-
-    for image_id in range(821, 822 + SETTLE_FRAMES):
-        session.capture(image_id)
-        taken.append(receive_image(session, image_id))
-
-        if has_new_settings(taken[-1]):
-            break
-
-    header = taken[-1]
+    session.capture(821)
+    header = receive_image(session, 821)
 
     session.set_exposure(10_000)
     session.set_gain(2.0)
@@ -932,18 +931,198 @@ def header_describes_frame_check(session: Session) -> Result:
     if header.bytesused > header.stride * header.height:
         return Result(name, False, f"{header.bytesused} bytes is more than stride x height ({layout})")
 
-    if not has_new_settings(header):
-        seen = ", ".join(f"{frame.exposure} us / {frame.analogue_gain:.2f}" for frame in taken)
-        return Result(name, False, f"asked for 12345 us / 1.50, but {len(taken)} frames were taken with: {seen}")
+    if not has_settings(header, 12_345, 1.5):
+        return Result(name, False, f"asked for 12345 us / 1.50, but the frame was taken with "
+                                   f"{header.exposure} us / {header.analogue_gain:.2f}")
 
     return Result(name, True, f"{layout}; {header.bytesused} bytes; exposure {header.exposure} us, "
-                              f"gain {header.analogue_gain:.2f}, in effect from frame {len(taken)} after the change")
+                              f"gain {header.analogue_gain:.2f}")
 
 
 def run_protocol(binary: Path, log_dir: Path) -> list[Result]:
     return run_one_server("protocol", binary, log_dir / "pi_check_protocol.log",
                           [ack_releases_buffer_check, unacknowledged_resent_check, header_describes_frame_check],
                           recover)
+
+
+# Settling: throwaway frames after a settings change
+
+
+SETTLING_TIMEOUT = 10.0
+LONG_EXPOSURE = 300_000     # long enough that throwaway frames are still running when the next command arrives
+
+
+def settling_count(session: Session) -> int:
+    return int(session.status()["settling"])
+
+
+def wait_settled(session: Session) -> None:
+    """Wait until no throwaway frame is in the camera."""
+
+    deadline = time.monotonic() + SETTLING_TIMEOUT
+
+    while settling_count(session) != 0:
+        if time.monotonic() > deadline:
+            raise WireError(f"still settling after {SETTLING_TIMEOUT:.0f} s")
+
+        time.sleep(0.1)
+
+
+def restore_settings(session: Session) -> None:
+    session.set_exposure(10_000)
+    session.set_gain(2.0)
+    wait_settled(session)
+
+
+def straight_after_change_check(session: Session) -> Result:
+    """Several settings changes, each followed at once by a capture."""
+
+    name = "settling 1 a capture straight after each settings change has the new exposure and gain"
+    changes = ((5_000, 1.0), (20_000, 2.5), (8_000, 4.0), (10_000, 2.0))
+    seen: list[str] = []
+
+    for image_id, (exposure_us, gain) in enumerate(changes, start=1001):
+        session.set_exposure(exposure_us)
+        session.set_gain(gain)
+
+        session.capture(image_id)
+        header = receive_image(session, image_id)
+
+        seen.append(f"{header.exposure} us / {header.analogue_gain:.2f}")
+
+        if not has_settings(header, exposure_us, gain):
+            return Result(name, False, f"asked for {exposure_us} us / {gain:.2f}, got {seen[-1]}")
+
+    return Result(name, True, f"{len(changes)} changes, each frame as asked: {', '.join(seen)}")
+
+
+def capture_while_settling_check(session: Session) -> Result:
+    """Hold every buffer but one, change a setting, and capture while the throwaway frames use that one."""
+
+    name = "settling 2 a capture while settling holds the only free buffer is accepted, with the new settings"
+
+    session.set_exposure(LONG_EXPOSURE)
+    wait_settled(session)
+
+    session.close_data()
+    time.sleep(SETTLE)
+
+    total = buffer_counts(session).total
+    held = [1100 + i for i in range(total - 1)]
+
+    for image_id in held:
+        if (reply := session.capture(image_id)).status != Status.OK:
+            return Result(name, False, f"capture {image_id} refused: {reply.text}")
+
+    # The throwaway frames start at once, on the one free buffer, and the sensor is still at the long exposure.
+    session.set_exposure(5_000)
+    lent = settling_count(session)
+
+    reply = session.capture(1199)
+
+    if reply.status != Status.OK:
+        return Result(name, False, f"refused while settling ({lent} buffer lent): {reply.text}")
+
+    session.open_data()
+    received = receive_in_order(session, total)
+
+    restore_settings(session)
+
+    if [header.image_id for header in received] != [*held, 1199]:
+        return Result(name, False, f"received {[header.image_id for header in received]}")
+
+    if lent != 1:
+        return Result(name, False, f"STATUS showed {lent} buffers settling straight after the change, not 1")
+
+    last = received[-1]
+
+    if not has_settings(last, 5_000, 2.0):
+        return Result(name, False, f"the capture was taken with {last.exposure} us / {last.analogue_gain:.2f}")
+
+    return Result(name, True, f"accepted with {total - 1} of {total} buffers held and 1 settling; "
+                              f"taken with {last.exposure} us")
+
+
+def held_buffers_settle_later_check(session: Session) -> Result:
+    """Every buffer held, then a settings change: settling waits for the first buffer to be delivered."""
+
+    name = "settling 3 with every buffer held a settings change waits; the next capture after delivery has it"
+
+    session.close_data()
+    time.sleep(SETTLE)
+
+    total = buffer_counts(session).total
+    held = [1200 + i for i in range(total)]
+
+    for image_id in held:
+        if (reply := session.capture(image_id)).status != Status.OK:
+            return Result(name, False, f"capture {image_id} refused: {reply.text}")
+
+    session.set_exposure(7_000)
+    lent = settling_count(session)
+    refused = session.capture(1298)
+
+    session.open_data()
+    received = receive_in_order(session, total)
+
+    session.capture(1299)
+    after = receive_image(session, 1299)
+
+    restore_settings(session)
+
+    if lent != 0:
+        return Result(name, False, f"{lent} buffers lent while every buffer was held")
+
+    if refused.status == Status.OK:
+        return Result(name, False, "a capture was accepted while every buffer was held")
+
+    if not all(has_settings(header, 10_000, 2.0) for header in received):
+        return Result(name, False, "a held frame doesn't have the settings it was captured with: "
+                                   + ", ".join(f"{header.exposure} us" for header in received))
+
+    if not has_settings(after, 7_000, 2.0):
+        return Result(name, False, f"the capture after delivery was taken with {after.exposure} us")
+
+    return Result(name, True, f"nothing lent and '{refused.text}'; {total} held frames at 10000 us, "
+                              f"then {after.exposure} us")
+
+
+def same_value_check(session: Session) -> Result:
+    """Setting the exposure it already has starts no throwaway frames; a new value does."""
+
+    name = "settling 4 setting a value to what it already is takes no throwaway frames; a new value does"
+
+    session.set_exposure(LONG_EXPOSURE)
+    wait_settled(session)
+
+    session.set_exposure(LONG_EXPOSURE)
+    same = settling_count(session)
+
+    session.set_exposure(LONG_EXPOSURE - 50_000)
+    different = settling_count(session)
+
+    restore_settings(session)
+
+    if same != 0:
+        return Result(name, False, f"{same} buffers settling after setting the same exposure")
+
+    if different == 0:
+        return Result(name, False, "no buffer settling after setting a new exposure")
+
+    return Result(name, True, f"same value: 0 settling; new value: {different} settling")
+
+
+def recover_settings(session: Session) -> None:
+    """recover(), and the default exposure and gain back, so a failed check can't leave its settings behind."""
+
+    recover(session)
+    restore_settings(session)
+
+
+def run_settling(binary: Path, log_dir: Path) -> list[Result]:
+    return run_one_server("settling", binary, log_dir / "pi_check_settling.log",
+                          [straight_after_change_check, capture_while_settling_check, held_buffers_settle_later_check,
+                           same_value_check], recover_settings)
 
 
 # Drain: Ctrl-C with frames outstanding
@@ -1031,7 +1210,7 @@ def run_drain(binary: Path, log_dir: Path) -> list[Result]:
 # Every group of checks, in the order "all" runs them.
 GROUPS: dict[str, Callable[[Path, Path], list[Result]]] = {
     "lifecycle": run_lifecycle, "connections": run_connections, "buffers": run_buffers, "camera": run_camera,
-    "protocol": run_protocol, "drain": run_drain,
+    "protocol": run_protocol, "settling": run_settling, "drain": run_drain,
 }
 
 
