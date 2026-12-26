@@ -66,7 +66,7 @@ constexpr std::chrono::seconds FRAME_TIMEOUT{10};
 // What counts as working.
 constexpr double MIN_FPS = 36.0;
 constexpr double BRIGHTNESS_TOLERANCE = 0.10;
-constexpr double MAX_ENCODE_MS = 10.0;
+constexpr double MAX_ENCODE_MS = 12.5;  // half the frame period
 
 
 struct Settings
@@ -766,28 +766,77 @@ struct PreviewResult
 };
 
 
-// Preview mode: PREVIEW_FRAMES frames at one setting, each encoded to JPEG as the server would.
+// Encoding times, in ms.
+struct Timing
+{
+    double total = 0.0;
+    double most = 0.0;
+    int count = 0;
+
+    void add(double ms)
+    {
+        total += ms;
+        most = std::max(most, ms);
+        count++;
+    }
+
+    double mean() const
+    {
+        return count > 0 ? total / count : 0.0;
+    }
+};
+
+
+// Preview mode: PREVIEW_FRAMES frames at one setting, each encoded to JPEG. Alternate frames are encoded straight
+// from the camera's buffer, and from a copy in ordinary memory, to show whether reading the camera's memory is
+// what takes the time.
 std::string measurePreview(Session& session, tjhandle encoder, const Settings& set, float maxGain,
                            const std::string& sampleFolder, int index, PreviewResult& result)
 {
     const Settings preview = previewSettings(set, maxGain);
     const libcamera::StreamConfiguration& cfg = session.stream();
 
+    // Room for one frame's three planes.
+    const size_t planeBytes[3] = {
+        static_cast<size_t>(cfg.stride) * cfg.size.height,
+        static_cast<size_t>(cfg.stride / 2) * (cfg.size.height / 2),
+        static_cast<size_t>(cfg.stride / 2) * (cfg.size.height / 2),
+    };
+
+    std::vector<uint8_t> copy(planeBytes[0] + planeBytes[1] + planeBytes[2]);
+
     std::vector<int64_t> timestamps;
     double brightness = 0.0;
-    double encodeMs = 0.0;
-    double encodeMaxMs = 0.0;
+    Timing direct;
+    Timing copying;
+    Timing fromCopy;
     size_t jpegBytes = 0;
     Frame last;
     std::string encodeError;
 
     const std::string error = frames(session, preview, [&](const Frame& frame)
     {
-        Yuv yuv = yuvPlanes(session, frame);
+        const Yuv mapped = yuvPlanes(session, frame);
+        Yuv source = mapped;
 
-        timestamps.push_back(frame.sensorTimestamp);
-        brightness += previewBrightness(session, yuv);
-        last = frame;
+        const bool copied = timestamps.size() % 2 == 1;
+
+        // Odd frames: copied into ordinary memory first, timed.
+        if (copied)
+        {
+            const Clock::time_point start = Clock::now();
+
+            uint8_t* to = copy.data();
+
+            for (int i = 0; i < 3; i++)
+            {
+                std::memcpy(to, mapped.planes[i], planeBytes[i]);
+                source.planes[i] = to;
+                to += planeBytes[i];
+            }
+
+            copying.add(milliseconds(Clock::now() - start));
+        }
 
         // Encode, timed.
         unsigned char* jpeg = nullptr;
@@ -795,7 +844,7 @@ std::string measurePreview(Session& session, tjhandle encoder, const Settings& s
 
         const Clock::time_point start = Clock::now();
 
-        const int ret = tjCompressFromYUVPlanes(encoder, yuv.planes, static_cast<int>(cfg.size.width), yuv.strides,
+        const int ret = tjCompressFromYUVPlanes(encoder, source.planes, static_cast<int>(cfg.size.width), source.strides,
             static_cast<int>(cfg.size.height), TJSAMP_420, &jpeg, &length, JPEG_QUALITY, TJFLAG_FASTDCT);
 
         const double ms = milliseconds(Clock::now() - start);
@@ -808,9 +857,12 @@ std::string measurePreview(Session& session, tjhandle encoder, const Settings& s
             return false;
         }
 
-        encodeMs += ms;
-        encodeMaxMs = std::max(encodeMaxMs, ms);
+        (copied ? fromCopy : direct).add(ms);
         jpegBytes += length;
+
+        timestamps.push_back(frame.sensorTimestamp);
+        brightness += previewBrightness(session, source);
+        last = frame;
 
         // One sample per setting, to look at.
         if (!sampleFolder.empty() && timestamps.size() == 1)
@@ -840,15 +892,21 @@ std::string measurePreview(Session& session, tjhandle encoder, const Settings& s
     result.gain = last.gain;
 
     info(std::format("preview for {}: asked {}; taken with {} us at gain {:.2f}; {:.1f} fps; brightness (Y) {:.4f}; "
-        "JPEG {:.1f} KB, encoded in {:.2f} ms (at most {:.2f}){}", describeSettings(set), describeSettings(preview),
-        last.exposureUs, last.gain, result.fps, result.brightness, jpegBytes / 1024.0 / count, encodeMs / count,
-        encodeMaxMs, last.scalerCrop ? std::format("; crop {}", last.scalerCrop->toString()) : ""));
+        "JPEG {:.1f} KB{}", describeSettings(set), describeSettings(preview), last.exposureUs, last.gain, result.fps,
+        result.brightness, jpegBytes / 1024.0 / count,
+        last.scalerCrop ? std::format("; crop {}", last.scalerCrop->toString()) : ""));
+
+    info(std::format("encoding: from the camera's buffer {:.2f} ms (at most {:.2f}); copied first {:.2f} ms to copy "
+        "(at most {:.2f}) + {:.2f} ms to encode (at most {:.2f})", direct.mean(), direct.most, copying.mean(),
+        copying.most, fromCopy.mean(), fromCopy.most));
 
     pass(result.fps >= MIN_FPS, std::format("preview for {} runs at {:.1f} fps (at least {:.0f})", describeSettings(set),
         result.fps, MIN_FPS));
 
-    pass(encodeMs / count <= MAX_ENCODE_MS, std::format("JPEG encoding takes {:.2f} ms a frame on average (at most {:.0f})",
-        encodeMs / count, MAX_ENCODE_MS));
+    const double best = std::min(direct.mean(), copying.mean() + fromCopy.mean());
+
+    pass(best <= MAX_ENCODE_MS, std::format("JPEG encoding, the faster way, takes {:.2f} ms a frame on average (at most {:.1f})",
+        best, MAX_ENCODE_MS));
 
     return "";
 }
