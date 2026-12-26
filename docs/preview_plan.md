@@ -125,7 +125,7 @@ New control commands (protocol version stays 1; old command numbers unchanged):
 - **Newest frame wins, end to end:**
   - When a preview request completes, the callback hands it to the preview thread.
   - The preview thread copies the newest completed buffer into ordinary memory, queues its request again straight away, then encodes the copy. Any older completed buffer is queued again without being copied or encoded.
-  - The JPEG goes into a single "newest frame" slot. Each viewer has its own sending thread, which sends whatever is newest whenever its socket can take it. A slow viewer skips frames; a stalled one is dropped after `SEND_TIMEOUT`, like a stalled message client.
+  - The JPEG goes into a single "newest frame" slot. One thread writes to every viewer without blocking, as the message server does, sending each whatever is newest whenever its socket can take it. A slow viewer skips frames; a stalled one is dropped after `SEND_TIMEOUT`, like a stalled message client.
 - **Viewers can stay connected across switches.** In capture mode they just receive nothing.
 - **Separate from the raw path:** its own threads and buffers. The data port never waits for it.
 

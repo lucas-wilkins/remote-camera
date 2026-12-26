@@ -59,6 +59,7 @@ TEST(protocol_struct_sizes)
     CHECK_EQ(sizeof(ImageDataHeader), size_t{79});
     CHECK_EQ(sizeof(DataAck), size_t{4});
     CHECK_EQ(sizeof(Goodbye), size_t{13});
+    CHECK_EQ(sizeof(PreviewHeader), size_t{48});
 }
 
 
@@ -69,6 +70,7 @@ TEST(protocol_hello_vectors)
 
     CHECK(encodeHello(Role::Data, CLIENT_ID) == data);
     CHECK(encodeHello(Role::Control, CLIENT_ID) == control);
+    CHECK(encodeHello(Role::Preview, CLIENT_ID) == hex("52 43 41 4d 01 00 03 ef cd ab 89 67 45 23 01"));
 
     const Hello decoded = readStruct<Hello>(data);
 
@@ -90,6 +92,8 @@ TEST(protocol_control_vectors)
     CHECK(capture_command(7, IMAGE_ID) == capture);
     CHECK(exposure_command(8, 10000) == exposure);
     CHECK(gain_command(9, 2.0f) == gain);
+    CHECK(control_frame(ControlType::PreviewStart, 11) == hex("04 0b 00 00 00 00 00 00 00"));
+    CHECK(control_frame(ControlType::PreviewStop, 12) == hex("05 0c 00 00 00 00 00 00 00"));
 
     const ControlHeader header = readStruct<ControlHeader>(capture);
 
@@ -118,6 +122,14 @@ TEST(protocol_message_vectors)
 
     CHECK(encodeMessage(Message{0, 0, IMAGE_ID, FRAME_SEQ, MessageStatus::Info, MessageEvent::FrameDelivered,
                                 ""}) == event);
+
+    const std::string started = hex(
+        "00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00"
+        "00 00 00 00 00 00 00 00 00 00 00 00 02 06 0f 00"
+        "00 00 50 72 65 76 69 65 77 20 73 74 61 72 74 65"
+        "64");
+
+    CHECK(encodeMessage(Message{0, 0, 0, 0, MessageStatus::Info, MessageEvent::PreviewStarted, "Preview started"}) == started);
 
     const MessageHeader header = readStruct<MessageHeader>(reply);
 
@@ -172,6 +184,31 @@ TEST(protocol_image_header_vector)
     CHECK_EQ(decoded.analogue_gain, 2.0f);
     CHECK_EQ(decoded.stride, uint32_t{6112});
     CHECK_EQ(decoded.format_modifier, uint64_t{0x0B00000000000001});
+}
+
+
+TEST(protocol_preview_header_vector)
+{
+    const std::string bytes = hex(
+        "52 50 56 57 a8 a7 a6 a5 a4 a3 a2 a1 15 8d 3a 93"
+        "75 e4 12 18 a8 61 00 00 00 00 00 00 00 00 00 41"
+        "80 02 00 00 e0 01 00 00 4a 50 45 47 00 28 00 00");
+
+    const PreviewHeader header{PREVIEW_MAGIC, FRAME_SEQ, 1734700000123456789, 25000, 8.0f, 640, 480, JPEG_FOURCC, 10240};
+
+    CHECK(bytesOf(header) == bytes);
+
+    const PreviewHeader decoded = readStruct<PreviewHeader>(bytes);
+
+    CHECK_EQ(decoded.magic, PREVIEW_MAGIC);
+    CHECK_EQ(decoded.preview_seq, FRAME_SEQ);
+    CHECK_EQ(decoded.timestamp, uint64_t{1734700000123456789});
+    CHECK_EQ(decoded.exposure, int64_t{25000});
+    CHECK(decoded.analogue_gain == 8.0f);
+    CHECK_EQ(decoded.width, uint32_t{640});
+    CHECK_EQ(decoded.height, uint32_t{480});
+    CHECK_EQ(decoded.pixel_format, uint32_t{0x4745504A});
+    CHECK_EQ(decoded.length, uint32_t{10240});
 }
 
 

@@ -26,6 +26,10 @@ constexpr uint32_t HELLO_MAGIC = 0x4D414352;   // "RCAM"
 constexpr uint32_t IMAGE_MAGIC = 0x474D4952;   // "RIMG"
 constexpr uint32_t ACK_MAGIC = 0x4B434152;     // "RACK"
 constexpr uint32_t GOODBYE_MAGIC = 0x45594252; // "RBYE"
+constexpr uint32_t PREVIEW_MAGIC = 0x57565052; // "RPVW"
+
+// The fourcc of a preview frame's body (§7.4).
+constexpr uint32_t JPEG_FOURCC = 0x4745504A;   // "JPEG"
 
 constexpr uint16_t VERSION = 1;
 
@@ -36,6 +40,8 @@ constexpr uint32_t MAX_MESSAGE_TEXT = 4096;
 constexpr size_t MAX_MESSAGE_CLIENTS = 8;
 constexpr size_t MAX_QUEUED_MESSAGES = 1000;
 constexpr std::chrono::seconds HANDSHAKE_TIMEOUT{5};
+constexpr size_t MAX_PREVIEW_CLIENTS = 4;
+constexpr uint32_t MAX_PREVIEW_BYTES = 4 * 1024 * 1024;
 
 constexpr int64_t MAX_EXPOSURE_US = 2147483647;
 
@@ -45,6 +51,7 @@ enum class Role : uint8_t
     Control = 0,
     Message = 1,
     Data = 2,
+    Preview = 3,
 };
 
 
@@ -54,6 +61,8 @@ enum class ControlType : uint8_t
     Capture = 1,
     SetExposure = 2,
     SetGain = 3,
+    PreviewStart = 4,
+    PreviewStop = 5,
 };
 
 
@@ -73,6 +82,8 @@ enum class MessageEvent : uint8_t
     FrameFailed = 3,
     CameraAvailable = 4,
     CameraUnavailable = 5,
+    PreviewStarted = 6,
+    PreviewStopped = 7,
 };
 
 
@@ -148,6 +159,20 @@ struct Goodbye
     uint64_t by_client_id;
 };
 
+// One preview frame (§7.4), followed by `length` bytes of JPEG.
+struct PreviewHeader
+{
+    uint32_t magic;
+    uint64_t preview_seq;
+    uint64_t timestamp;
+    int64_t exposure;
+    float analogue_gain;
+    uint32_t width;
+    uint32_t height;
+    uint32_t pixel_format;
+    uint32_t length;
+};
+
 #pragma pack(pop)
 
 
@@ -163,6 +188,7 @@ static_assert(sizeof(MessageHeader) == 34);
 static_assert(sizeof(ImageDataHeader) == 79);
 static_assert(sizeof(DataAck) == 4);
 static_assert(sizeof(Goodbye) == 13);
+static_assert(sizeof(PreviewHeader) == 48);
 
 
 // A struct's bytes, as sent.
@@ -266,6 +292,7 @@ inline const char* roleName(Role role)
     case Role::Control: return "control";
     case Role::Message: return "message";
     case Role::Data:    return "data";
+    case Role::Preview: return "preview";
     }
 
     return "?";
