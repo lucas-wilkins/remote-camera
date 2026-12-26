@@ -23,8 +23,8 @@ buffers:
   4. 200 captures in a row leave every buffer free: nothing leaks.
 
 camera (the camera stays attached; nothing needs unplugging):
-  1. camera_cycle_check opens and closes the real camera 5 times in one process, as the server does when it
-     reopens a lost camera: every buffer comes back exactly once, including when stopped with all of them
+  1. camera_cycle_check opens and closes the real camera 6 times in one process, alternating capture and preview
+     mode, as the server does when it reopens a lost camera or switches mode: every buffer comes back exactly once, including when stopped with all of them
      queued; nothing comes back after stop(); and nothing is left open or mapped after each close.
   2. Another program (rpicam-hello or libcamera-hello) holds the camera, and the server is started: it stays
      up through several retries; a new message client is told there is no camera without sending STATUS;
@@ -619,7 +619,7 @@ def run_buffers(binary: Path, log_dir: Path) -> list[Result]:
 
 
 NO_CAMERA_RUN = 10.0        # long enough for several open retries
-CYCLES = 5
+CYCLES = 6
 CYCLE_TIMEOUT = 180.0
 HOLDER_SETTLE = 5.0         # time for the other program to open the camera
 CAMERA_OPEN_TIMEOUT = 30.0  # a retry, then the warm-up
@@ -636,7 +636,7 @@ def is_sim(binary: Path) -> bool:
 def cycle_check(binary: Path, log_dir: Path) -> Result:
     """Run camera_cycle_check, built next to the server, and keep its output."""
 
-    name = f"camera 1 the real camera opens and closes {CYCLES} times, and every buffer comes back"
+    name = f"camera 1 the real camera opens and closes {CYCLES} times, in both modes, and every buffer comes back"
     cycler = binary.parent / "camera_cycle_check"
 
     if not cycler.is_file():

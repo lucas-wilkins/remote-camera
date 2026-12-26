@@ -4,6 +4,7 @@
 
 #include "sim_backend.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstring>
 #include <format>
@@ -19,18 +20,38 @@ SimBackend::~SimBackend()
 }
 
 
-std::string SimBackend::open()
+std::string SimBackend::open(CameraMode mode)
 {
     opens_++;
 
     if (opens_ <= options_.failOpens)
         return "simulated failure to open the camera";
 
-    // Buffers, mapped (here, plain memory) for as long as the camera is open.
-    memory_.assign(options_.buffers, std::vector<std::byte>(options_.frameBytes));
+    mode_ = mode;
 
-    for (const std::vector<std::byte>& buffer : memory_)
-        planes_.push_back({std::span<const std::byte>(buffer.data(), buffer.size())});
+    // Buffers, mapped (here, plain memory) for as long as the camera is open.
+    if (mode_ == CameraMode::Capture)
+    {
+        memory_.assign(options_.buffers, std::vector<std::byte>(options_.frameBytes));
+
+        for (const std::vector<std::byte>& buffer : memory_)
+            planes_.push_back({std::span<const std::byte>(buffer.data(), buffer.size())});
+    }
+    else
+    {
+        // Y, U and V one after the other, seen as three planes.
+        const size_t ySize = size_t{PREVIEW_WIDTH} * PREVIEW_HEIGHT;
+        const size_t cSize = ySize / 4;
+
+        memory_.assign(options_.previewBuffers, std::vector<std::byte>(ySize + 2 * cSize));
+
+        for (const std::vector<std::byte>& buffer : memory_)
+        {
+            const std::span<const std::byte> all(buffer.data(), buffer.size());
+
+            planes_.push_back({all.subspan(0, ySize), all.subspan(ySize, cSize), all.subspan(ySize + cSize, cSize)});
+        }
+    }
 
     framesSinceOpen_ = 0;
 
@@ -108,12 +129,18 @@ std::string SimBackend::queue(int buffer, const FrameSettings& settings)
         if (!running_)
             return "the camera is not running";
 
-        queue_.push_back({buffer, settings});
+        queue_.push_back({buffer, mode_ == CameraMode::Preview ? previewSettings(settings, options_.maxGain) : settings});
     }
 
     changed_.notify_all();
 
     return "";
+}
+
+
+CameraMode SimBackend::mode() const
+{
+    return mode_;
 }
 
 
@@ -131,6 +158,9 @@ const std::vector<std::span<const std::byte>>& SimBackend::planes(int buffer) co
 
 StreamFormat SimBackend::format() const
 {
+    if (mode_ == CameraMode::Preview)
+        return StreamFormat{PREVIEW_WIDTH, PREVIEW_HEIGHT, PREVIEW_WIDTH, YUV420_FOURCC, 0};
+
     // DRM fourcc "RGGB": 8-bit Bayer, linear (modifier 0).
     constexpr uint32_t RGGB = 'R' | ('G' << 8) | ('G' << 16) | (uint32_t{'B'} << 24);
 
@@ -142,7 +172,11 @@ StreamFormat SimBackend::format() const
 
 std::string SimBackend::description() const
 {
-    return std::format("simulated camera, {} bytes per frame, {} buffers", options_.frameBytes, options_.buffers);
+    if (mode_ == CameraMode::Preview)
+        return std::format("simulated camera, preview mode: {} x {} YUV420, {} buffers", PREVIEW_WIDTH, PREVIEW_HEIGHT,
+            options_.previewBuffers);
+
+    return std::format("simulated camera, capture mode: {} bytes per frame, {} buffers", options_.frameBytes, options_.buffers);
 }
 
 
@@ -180,8 +214,10 @@ void SimBackend::run()
             requested_.pop_front();
         }
 
-        // The exposure.
-        std::this_thread::sleep_for(std::chrono::microseconds(std::max<int64_t>(sensor_.settings.exposureUs, 0)));
+        // The exposure; in preview mode, the fixed frame period, which the exposure never exceeds.
+        const int64_t frameUs = mode_ == CameraMode::Preview ? PREVIEW_FRAME_PERIOD_US : std::max<int64_t>(sensor_.settings.exposureUs, 0);
+
+        std::this_thread::sleep_for(std::chrono::microseconds(frameUs));
 
         framesSinceOpen_++;
 
@@ -198,12 +234,15 @@ void SimBackend::run()
         else if (options_.failEvery > 0 && afterStartup % options_.failEvery == 0)
             completion.result = FrameResult::Error;
 
-        fill(next.buffer, next.settings.image_id);
+        if (mode_ == CameraMode::Preview)
+            fillPreview(next.buffer);
+        else
+            fill(next.buffer, next.settings.image_id);
 
-        completion.info.bytesused = static_cast<uint32_t>(options_.frameBytes);
+        completion.info.bytesused = static_cast<uint32_t>(memory_[next.buffer].size());
         completion.info.exposure = sensor_.settings.exposureUs;
         completion.info.gain = sensor_.settings.gain;
-        completion.info.frameDuration = sensor_.settings.exposureUs;
+        completion.info.frameDuration = frameUs;
 
         if (options_.reportSettingsFrom)
             completion.info.settingsFrom = sensor_.request;
@@ -235,4 +274,21 @@ void SimBackend::fill(int buffer, uint64_t image_id)
         memory[i] = static_cast<std::byte>(i & 0xff);
 
     std::memcpy(memory.data(), &image_id, std::min(sizeof(image_id), memory.size()));
+}
+
+
+void SimBackend::fillPreview(int buffer)
+{
+    std::vector<std::byte>& memory = memory_[buffer];
+
+    const size_t ySize = size_t{PREVIEW_WIDTH} * PREVIEW_HEIGHT;
+    const unsigned shift = static_cast<unsigned>(framesSinceOpen_) * 4;
+
+    for (uint32_t row = 0; row < PREVIEW_HEIGHT; row++)
+    {
+        for (uint32_t column = 0; column < PREVIEW_WIDTH; column++)
+            memory[size_t{row} * PREVIEW_WIDTH + column] = static_cast<std::byte>((row + column + shift) & 0xff);
+    }
+
+    std::fill(memory.begin() + static_cast<std::ptrdiff_t>(ySize), memory.end(), std::byte{128});
 }

@@ -37,6 +37,15 @@ if(NOT LIBCAMERA_FOUND)
     set(LIBCAMERA_LIBRARIES "")
 endif()
 
+# libjpeg-turbo, for the preview's JPEG encoding: libturbojpeg0-dev on Raspberry Pi OS and Debian.
+if(PkgConfig_FOUND)
+    pkg_check_modules(TURBOJPEG libturbojpeg)
+
+    if(NOT TURBOJPEG_FOUND)
+        message(FATAL_ERROR "libjpeg-turbo wasn't found: install it with sudo apt install libturbojpeg0-dev")
+    endif()
+endif()
+
 add_executable(server
         main.cpp
         libcamera_backend.cpp
@@ -98,6 +107,7 @@ target_compile_options(test_capture PRIVATE
 add_library(server_compile_check OBJECT
         main.cpp
         libcamera_backend.cpp
+        jpeg_encoder.cpp
         rc_utils.cpp
         tests/camera_cycle_check.cpp
 )
@@ -107,6 +117,7 @@ set_target_properties(server_compile_check PROPERTIES EXCLUDE_FROM_ALL TRUE)
 target_include_directories(server_compile_check PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}
         ${LIBCAMERA_INCLUDE_DIRS}
+        ${TURBOJPEG_INCLUDE_DIRS}
 )
 
 target_compile_options(server_compile_check PRIVATE
@@ -125,9 +136,11 @@ add_executable(server_tests
         tests/test_frame_send_server.cpp
         tests/test_message_server.cpp
         tests/test_pending_frames.cpp
+        tests/test_preview.cpp
         tests/test_protocol.cpp
         tests/test_settle_check.cpp
         tests/test_tcp_server.cpp
+        jpeg_encoder.cpp
         rc_utils.cpp
 )
 
@@ -135,10 +148,16 @@ set_target_properties(server_tests PROPERTIES EXCLUDE_FROM_ALL TRUE)
 
 target_include_directories(server_tests PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}
+        ${TURBOJPEG_INCLUDE_DIRS}
+)
+
+target_link_directories(server_tests PRIVATE
+        ${TURBOJPEG_LIBRARY_DIRS}
 )
 
 target_link_libraries(server_tests PRIVATE
         Threads::Threads
+        ${TURBOJPEG_LIBRARIES}
 )
 
 
@@ -191,13 +210,9 @@ endif()
 
 
 # Probe for the preview plan (tests/preview_probe.cpp): tries the preview mode on the real camera, with JPEG
-# encoding by libjpeg-turbo (libturbojpeg0-dev). Only on the Pi, and only built when asked for.
+# encoding by libjpeg-turbo. Only on the Pi, and only built when asked for.
 
 if(LIBCAMERA_FOUND)
-    pkg_check_modules(TURBOJPEG libturbojpeg)
-endif()
-
-if(LIBCAMERA_FOUND AND TURBOJPEG_FOUND)
     add_executable(preview_probe
             tests/preview_probe.cpp
     )

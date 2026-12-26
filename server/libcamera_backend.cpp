@@ -26,8 +26,10 @@ LibcameraBackend::~LibcameraBackend()
 }
 
 
-std::string LibcameraBackend::open()
+std::string LibcameraBackend::open(CameraMode mode)
 {
+    mode_ = mode;
+
     // Anything that fails below undoes what was done before it.
     auto fail = [this](std::string reason)
     {
@@ -61,25 +63,16 @@ std::string LibcameraBackend::open()
 
     acquired_ = true;
 
-    // Configure it for raw capture.
-    config_ = camera_->generateConfiguration({libcamera::StreamRole::Raw});
-
-    if (!config_ || config_->size() != 1)
-        return fail("no raw configuration available");
-
-    const libcamera::CameraConfiguration::Status status = config_->validate();
-
-    if (status == libcamera::CameraConfiguration::Invalid)
-        return fail("the configuration is invalid");
-
-    if (status == libcamera::CameraConfiguration::Adjusted)
-        std::cout << "Configuration was adjusted\n";
-
-    if (const int ret = camera_->configure(config_.get()); ret < 0)
-        return fail(std::format("configure() failed: {}", std::strerror(-ret)));
+    // Configure it for the mode.
+    if (std::string error = configure(); !error.empty())
+        return fail(error);
 
     const libcamera::StreamConfiguration& cfg = config_->at(0);
     stream_ = cfg.stream();
+
+    // The highest gain the preview may raise to.
+    if (const auto found = camera_->controls().find(&libcamera::controls::AnalogueGain); found != camera_->controls().end())
+        maxGain_ = found->second.max().get<float>();
 
     // Buffers, one request per buffer, and the buffers mapped once.
     allocator_ = std::make_unique<libcamera::FrameBufferAllocator>(camera_);
@@ -114,7 +107,10 @@ std::string LibcameraBackend::open()
 
     delivering_ = true;
 
-    if (const int ret = camera_->start(); ret < 0)
+    libcamera::ControlList startControls(libcamera::controls::controls);
+    addControls(startControls);
+
+    if (const int ret = camera_->start(&startControls); ret < 0)
     {
         delivering_ = false;
         return fail(std::format("start() failed: {}", std::strerror(-ret)));
@@ -130,20 +126,93 @@ std::string LibcameraBackend::open()
         cfg.pixelFormat.modifier(),
     };
 
-    description_ = std::format("{} x {}, {} (fourcc 0x{:08X}, modifier 0x{:016X}), stride {}, {} buffers",
-        cfg.size.width, cfg.size.height, cfg.pixelFormat.toString(), format_.pixelFormat, format_.modifier,
-        cfg.stride, buffers.size());
+    description_ = std::format("{}: {} x {}, {} (fourcc 0x{:08X}, modifier 0x{:016X}), stride {}, {} buffers",
+        mode_ == CameraMode::Preview ? "preview mode" : "capture mode", cfg.size.width, cfg.size.height,
+        cfg.pixelFormat.toString(), format_.pixelFormat, format_.modifier, cfg.stride, buffers.size());
 
     return "";
 }
 
 
 /*
- * Map every plane of every buffer, read-only.
+ * Capture mode: the one raw stream. Preview mode: one 640x480 YUV420 stream from the binned sensor mode,
+ * which keeps the whole field of view.
+ */
+std::string LibcameraBackend::configure()
+{
+    if (mode_ == CameraMode::Capture)
+    {
+        config_ = camera_->generateConfiguration({libcamera::StreamRole::Raw});
+    }
+    else
+    {
+        config_ = camera_->generateConfiguration({libcamera::StreamRole::Viewfinder});
+
+        if (config_ && config_->size() == 1)
+        {
+            libcamera::StreamConfiguration& cfg = config_->at(0);
+            cfg.pixelFormat = libcamera::formats::YUV420;
+            cfg.size = {PREVIEW_WIDTH, PREVIEW_HEIGHT};
+
+            libcamera::SensorConfiguration sensor;
+            sensor.bitDepth = PREVIEW_SENSOR_BIT_DEPTH;
+            sensor.outputSize = {PREVIEW_SENSOR_WIDTH, PREVIEW_SENSOR_HEIGHT};
+            config_->sensorConfig = sensor;
+        }
+    }
+
+    if (!config_ || config_->size() != 1)
+        return mode_ == CameraMode::Capture ? "no raw configuration available" : "no preview configuration available";
+
+    const libcamera::CameraConfiguration::Status status = config_->validate();
+
+    if (status == libcamera::CameraConfiguration::Invalid)
+        return "the configuration is invalid";
+
+    if (status == libcamera::CameraConfiguration::Adjusted)
+        std::cout << std::format("Configuration was adjusted to {}\n", config_->at(0).toString());
+
+    // The preview must be exactly what was asked for: the rest of the server relies on its size and format.
+    if (mode_ == CameraMode::Preview)
+    {
+        const libcamera::StreamConfiguration& cfg = config_->at(0);
+
+        if (cfg.size.width != PREVIEW_WIDTH || cfg.size.height != PREVIEW_HEIGHT || cfg.pixelFormat != libcamera::formats::YUV420)
+            return std::format("the preview configuration was adjusted to {}", cfg.toString());
+    }
+
+    if (const int ret = camera_->configure(config_.get()); ret < 0)
+        return std::format("configure() failed: {}", std::strerror(-ret));
+
+    return "";
+}
+
+
+/*
+ * Controls every request carries, and start() too. Preview mode fixes the frame rate.
+ */
+void LibcameraBackend::addControls(libcamera::ControlList& controls) const
+{
+    if (mode_ != CameraMode::Preview)
+        return;
+
+    // The control's own span type: libcamera::Span in older libcamera, std::span in newer.
+    using FrameLimits = decltype(libcamera::controls::FrameDurationLimits)::type;
+
+    static const int64_t limits[2] = {PREVIEW_FRAME_PERIOD_US, PREVIEW_FRAME_PERIOD_US};
+
+    controls.set(libcamera::controls::FrameDurationLimits, FrameLimits(limits));
+}
+
+
+/*
+ * Map every plane of every buffer, read-only. A preview buffer may come as one plane holding all three; it
+ * is split, so the rest of the server always sees Y, U and V.
  */
 std::string LibcameraBackend::mapBuffers()
 {
     const long pageSize = sysconf(_SC_PAGESIZE);
+    const libcamera::StreamConfiguration& cfg = config_->at(0);
 
     for (const std::unique_ptr<libcamera::FrameBuffer>& buffer : allocator_->buffers(stream_))
     {
@@ -163,6 +232,22 @@ std::string LibcameraBackend::mapBuffers()
             mappings_.push_back({address, mapLength});
             planes.emplace_back(static_cast<const std::byte*>(address) + delta, plane.length);
         }
+
+        if (mode_ == CameraMode::Preview && planes.size() == 1)
+        {
+            const size_t ySize = static_cast<size_t>(cfg.stride) * cfg.size.height;
+            const size_t cSize = static_cast<size_t>(cfg.stride / 2) * (cfg.size.height / 2);
+
+            const std::span<const std::byte> all = planes[0];
+
+            if (all.size() < ySize + 2 * cSize)
+                return std::format("a preview buffer is {} bytes, too small for 640x480 YUV420", all.size());
+
+            planes = {all.subspan(0, ySize), all.subspan(ySize, cSize), all.subspan(ySize + cSize, cSize)};
+        }
+
+        if (mode_ == CameraMode::Preview && planes.size() != 3)
+            return std::format("a preview buffer has {} planes, not 3", planes.size());
 
         planes_.push_back(std::move(planes));
     }
@@ -221,6 +306,7 @@ void LibcameraBackend::close()
 
     format_ = StreamFormat{};
     description_.clear();
+    maxGain_ = 1.0f;
 }
 
 
@@ -234,15 +320,25 @@ std::string LibcameraBackend::queue(int buffer, const FrameSettings& settings)
     // The request is idle, so it is safe to reset and requeue.
     request->reuse(libcamera::Request::ReuseBuffers);
 
-    // Manual exposure settings
+    // Manual exposure settings; the preview's own, worked out from them, in preview mode.
+    const FrameSettings used = mode_ == CameraMode::Preview ? previewSettings(settings, maxGain_) : settings;
+
     request->controls().set(libcamera::controls::AeEnable, false);
-    request->controls().set(libcamera::controls::ExposureTime, static_cast<int32_t>(settings.exposureUs));
-    request->controls().set(libcamera::controls::AnalogueGain, settings.gain);
+    request->controls().set(libcamera::controls::ExposureTime, static_cast<int32_t>(used.exposureUs));
+    request->controls().set(libcamera::controls::AnalogueGain, used.gain);
+
+    addControls(request->controls());
 
     if (const int ret = camera_->queueRequest(request); ret < 0)
         return std::format("queueRequest() failed: {}", std::strerror(-ret));
 
     return "";
+}
+
+
+CameraMode LibcameraBackend::mode() const
+{
+    return mode_;
 }
 
 

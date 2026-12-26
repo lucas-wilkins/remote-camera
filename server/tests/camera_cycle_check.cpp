@@ -4,13 +4,16 @@
 //
 //     server/build/camera_cycle_check [cycles]
 //
-// Opens and closes the camera through LibcameraBackend, as the server does when it reopens a lost camera,
-// several times in one process. Each cycle checks that:
+// Opens and closes the camera through LibcameraBackend, as the server does when it reopens a lost camera or
+// switches between capture and preview mode, several times in one process, alternating the two modes (odd
+// cycles capture, even cycles preview). Each cycle checks that:
 //  - the camera opens, and every buffer's mapped memory can be read;
 //  - every queued buffer comes back exactly once;
 //  - when stop() is called with every buffer queued, each one comes back exactly once, inside stop();
 //  - nothing comes back after stop() has returned;
-//  - closing frees everything: the number of open files and memory mappings is the same after every cycle.
+//  - in preview mode, every buffer has three planes of the sizes 640x480 YUV420 needs;
+//  - closing frees everything: the number of open files and memory mappings after each cycle is the same as
+//    after the first cycle in the same mode.
 //
 // Prints PASS or FAIL for each cycle, and exits non-zero if any fails.
 //
@@ -192,10 +195,33 @@ size_t touchPlanes(const CameraBackend& camera)
 }
 
 
-// One open-use-close cycle. Returns an empty string if it passed; otherwise what went wrong.
-std::string cycle(CameraBackend& camera, Returns& returns, std::string& detail)
+// In preview mode: three planes per buffer, Y then half-size U and V. Returns an empty string, or what's wrong.
+std::string checkPreviewPlanes(const CameraBackend& camera)
 {
-    if (std::string error = camera.open(); !error.empty())
+    const StreamFormat format = camera.format();
+
+    if (format.width != PREVIEW_WIDTH || format.height != PREVIEW_HEIGHT || format.pixelFormat != YUV420_FOURCC)
+        return std::format("the preview is {} x {}, fourcc 0x{:08X}", format.width, format.height, format.pixelFormat);
+
+    const size_t ySize = size_t{format.stride} * format.height;
+    const size_t cSize = size_t{format.stride / 2} * (format.height / 2);
+
+    for (size_t buffer = 0; buffer < camera.bufferCount(); buffer++)
+    {
+        const std::vector<std::span<const std::byte>>& planes = camera.planes(static_cast<int>(buffer));
+
+        if (planes.size() != 3 || planes[0].size() < ySize || planes[1].size() < cSize || planes[2].size() < cSize)
+            return std::format("preview buffer {} has {} planes, or planes too small", buffer, planes.size());
+    }
+
+    return "";
+}
+
+
+// One open-use-close cycle. Returns an empty string if it passed; otherwise what went wrong.
+std::string cycle(CameraBackend& camera, CameraMode mode, Returns& returns, std::string& detail)
+{
+    if (std::string error = camera.open(mode); !error.empty())
         return std::format("open failed: {}", error);
 
     // Any failure from here on must still close the camera.
@@ -216,6 +242,12 @@ std::string cycle(CameraBackend& camera, Returns& returns, std::string& detail)
 
     if (bytes == 0)
         return fail("the buffers have no mapped memory");
+
+    if (mode == CameraMode::Preview)
+    {
+        if (std::string error = checkPreviewPlanes(camera); !error.empty())
+            return fail(error);
+    }
 
     // Every queued buffer comes back exactly once.
     returns.reset(buffers);
@@ -258,7 +290,8 @@ std::string cycle(CameraBackend& camera, Returns& returns, std::string& detail)
 
     camera.close();
 
-    detail = std::format("{} buffers, {} bytes mapped", buffers, bytes);
+    detail = std::format("{} mode, {} buffers, {} bytes mapped", mode == CameraMode::Preview ? "preview" : "capture",
+        buffers, bytes);
 
     return "";
 }
@@ -268,7 +301,7 @@ std::string cycle(CameraBackend& camera, Returns& returns, std::string& detail)
 
 int main(int argc, char** argv)
 {
-    const int cycles = argc > 1 ? std::max(2, std::atoi(argv[1])) : 5;
+    const int cycles = argc > 1 ? std::max(4, std::atoi(argv[1])) : 6;
 
     Returns returns;
 
@@ -276,27 +309,35 @@ int main(int argc, char** argv)
     camera.onComplete = [&returns](const Completion& completion) { returns.add(completion); };
 
     int failed = 0;
-    size_t firstFiles = 0;
-    size_t firstMappings = 0;
+
+    // After the first cycle in each mode: capture, then preview.
+    size_t firstFiles[2] = {};
+    size_t firstMappings[2] = {};
+    int firstCycle[2] = {};
 
     for (int i = 1; i <= cycles; i++)
     {
+        const CameraMode mode = i % 2 == 1 ? CameraMode::Capture : CameraMode::Preview;
+        const int m = mode == CameraMode::Capture ? 0 : 1;
+
         std::string detail;
-        std::string error = cycle(camera, returns, detail);
+        std::string error = cycle(camera, mode, returns, detail);
 
         const size_t files = openFiles();
         const size_t maps = mappings();
 
-        // The first cycle starts libcamera's own threads and files, which stay; later cycles must match it.
-        if (i == 1)
+        // The first cycle in a mode may start libcamera threads and files of its own, which stay; later cycles in
+        // that mode must match it.
+        if (firstCycle[m] == 0)
         {
-            firstFiles = files;
-            firstMappings = maps;
+            firstCycle[m] = i;
+            firstFiles[m] = files;
+            firstMappings[m] = maps;
         }
-        else if (error.empty() && (files != firstFiles || maps != firstMappings))
+        else if (error.empty() && (files != firstFiles[m] || maps != firstMappings[m]))
         {
-            error = std::format("something wasn't freed: {} open files and {} mappings, after cycle 1 {} and {}",
-                files, maps, firstFiles, firstMappings);
+            error = std::format("something wasn't freed: {} open files and {} mappings, after cycle {} {} and {}",
+                files, maps, firstCycle[m], firstFiles[m], firstMappings[m]);
         }
 
         if (error.empty())

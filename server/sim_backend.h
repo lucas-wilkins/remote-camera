@@ -1,8 +1,9 @@
 //
 // A simulated camera, for running the whole server on the PC (server_sim).
 //
-// Each queued buffer is filled after its exposure time with a known pattern: the frame's image_id as
-// 8 little-endian bytes, then byte i of the frame holds (i & 0xff). As on the Pi, a new exposure or gain
+// Capture mode: each queued buffer is filled after its exposure time with a known pattern: the frame's image_id
+// as 8 little-endian bytes, then byte i of the frame holds (i & 0xff). Preview mode: 640x480 YUV420 frames,
+// one every preview frame period, a diagonal gradient in Y that moves with each frame, and grey U and V. As on the Pi, a new exposure or gain
 // reaches the sensor a couple of frames after it was asked for: frame N is taken with the settings of
 // the request queued settingsDelay frames before it. It can be told to fail in the ways
 // a real camera does, so the server's handling of them can be tested.
@@ -32,6 +33,8 @@ struct SimOptions
 {
     size_t buffers = 2;
     size_t frameBytes = 1024 * 1024;   // rows of SIM_STRIDE bytes; the last may be short
+    size_t previewBuffers = 4;         // as libcamera gives on the Pi
+    float maxGain = 16.0f;             // the highest gain the preview may raise to
 
     int failOpens = 0;            // the first N opens fail
     int startupFrames = 3;        // after each open, the first N frames are startup frames
@@ -51,12 +54,13 @@ public:
     explicit SimBackend(SimOptions options);
     ~SimBackend() override;
 
-    std::string open() override;
+    std::string open(CameraMode mode) override;
     void stop() override;
     void close() override;
 
     std::string queue(int buffer, const FrameSettings& settings) override;
 
+    CameraMode mode() const override;
     size_t bufferCount() const override;
     const std::vector<std::span<const std::byte>>& planes(int buffer) const override;
 
@@ -73,8 +77,10 @@ private:
 
     void run();
     void fill(int buffer, uint64_t image_id);
+    void fillPreview(int buffer);
 
     SimOptions options_;
+    CameraMode mode_ = CameraMode::Capture;
 
     int opens_ = 0;
     int framesSinceOpen_ = 0;

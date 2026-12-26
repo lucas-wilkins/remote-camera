@@ -479,7 +479,7 @@ private:
         nextAttempt = std::chrono::steady_clock::now() + RETRY_INTERVAL;
         cameraDisconnected = false;
 
-        std::string error = camera->open();
+        std::string error = camera->open(CameraMode::Capture);
 
         // Fresh buffers: one handle each, and a record for each one's frame. Nothing is pending while
         // the camera is closed, so the pending list takes the new handles.
