@@ -343,11 +343,14 @@ public:
 
 private:
 
-    static libcamera::Span<const int64_t, 2> frameLimits()
+    // The control's own span type: libcamera::Span in older libcamera, std::span in newer.
+    using FrameLimits = decltype(libcamera::controls::FrameDurationLimits)::type;
+
+    static FrameLimits frameLimits()
     {
         static const int64_t limits[2] = {FRAME_PERIOD_US, FRAME_PERIOD_US};
 
-        return libcamera::Span<const int64_t, 2>(limits);
+        return FrameLimits(limits);
     }
 
     std::string configure()
