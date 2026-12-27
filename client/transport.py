@@ -26,7 +26,7 @@ StateCallback = Callable[[ConnectionState, str], None]
 
 @dataclass
 class ConnectionConfig:
-    host: str = "192.168.1.9"
+    host: str = "10.0.0.10"
     control_port: int = 10001
     message_port: int = 10002
     data_port: int = 10003

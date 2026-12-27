@@ -29,6 +29,18 @@ To stop it, press **Ctrl-C**. It first finishes sending any frames already taken
 
 If the camera isn't connected, or another program is using it, the server still starts, reports that it has no camera, and keeps trying to open it every 3 s.
 
+### Starting the server when the Pi boots
+
+To have the server start by itself whenever the Pi boots, build it, then run this once from the repository's folder, as the user the server should run as:
+
+```
+bash install_service.sh
+```
+
+It installs a systemd service called `remote-camera` and starts it. Any arguments are passed on to the server, for example other ports: `bash install_service.sh -c 11001 -m 11002 -d 11003 -p 11004`. To change them, run it again with the new ones. The service also restarts the server if it ever exits with an error. Control it with `sudo systemctl stop remote-camera`, `start`, `restart` (after rebuilding) and `disable` (to stop it starting at boot), and follow its output with `journalctl -u remote-camera -f`.
+
+While the service is running, stop it before running the server by hand, or `remote_update.sh`: only one server can use the ports and the camera at a time.
+
 ### Building the server
 
 On Raspberry Pi OS, install the tools and libraries once:
