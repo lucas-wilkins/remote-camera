@@ -10,5 +10,3 @@ server/build/
 server/build-wsl/
 server/cmake-build-*/
 
-# Saved test image
-client/image.bin

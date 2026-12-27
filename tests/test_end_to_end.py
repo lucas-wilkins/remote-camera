@@ -1,4 +1,4 @@
-"""End-to-end tests: client_api talking to the server, over real sockets.
+"""End-to-end tests: the client package talking to the server, over real sockets.
 
 On the Raspberry Pi these run against the real server and camera (./run_end_to_end_tests.sh); on a PC, against
 server_sim in WSL (py -3.13 -m pytest tests). Each test starts its own server.
@@ -17,9 +17,9 @@ from collections.abc import Callable
 import numpy as np
 import pytest
 
-from client_api import (CLOSED, CommandError, ConnectionEvent, ControlClient, DataClient, Frame, Message,
+from client import (CLOSED, CommandError, ConnectionEvent, ControlClient, DataClient, Frame, Message,
                         MessageEvent, MessageStatus, RemoteCamera, ReplacedError)
-from client_api.transport import ConnectionConfig
+from client.transport import ConnectionConfig
 from conftest import TIMEOUT, Closeable, Collected, ServerProcess, eventually, status, wait_for_camera
 
 # Long enough that the server's throwaway frames are still in the camera when the next command arrives.

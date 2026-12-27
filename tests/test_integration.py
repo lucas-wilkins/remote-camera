@@ -1,4 +1,4 @@
-"""Integration tests: client_api against the server when connections fail, with the data client in its own process.
+"""Integration tests: client against the server when connections fail, with the data client in its own process.
 
 These cover the rows of docs/improvements.md §6 that can be run without a second machine or pulling a cable. The
 data client is always tests/receiver.py, a separate program, so nothing depends on it sharing a process with the
@@ -20,9 +20,9 @@ from collections.abc import Callable, Iterator
 
 import pytest
 
-from client_api import CommandError, ConnectionConfig, ControlClient, MessageEvent, NotConnectedError, PreviewClient
-from client_api.protocol import Role
-from client_api.transport import close_quietly, new_client_id, open_connection
+from client import CommandError, ConnectionConfig, ControlClient, MessageEvent, NotConnectedError, PreviewClient
+from client.protocol import Role
+from client.transport import close_quietly, new_client_id, open_connection
 from conftest import (DATA_PORT, HOST, PROXY_DATA_PORT, SHUTDOWN_TIMEOUT, STARTUP_TIMEOUT, TIMEOUT, Closeable,
                       Proxies, Receiver, ServerProcess, eventually, simulated_frame_digest, status, wait_for_camera)
 

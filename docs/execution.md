@@ -4,6 +4,8 @@ How to carry out [improvements.md](improvements.md) (server) and [client_plan.md
 
 The design principles in [server_design.md](server_design.md) apply to every stage.
 
+> **Since done:** the old `client/` folder has been removed, and the API's `client_api/` folder renamed `client/` (the package is now imported as `client`). The notes below are as they were written: in them, `client_api` is today's `client`, and `client/` is the old client.
+
 ## 1. Stage overview
 
 The stages run one at a time, in this order. Each one starts only when the one before it is done.

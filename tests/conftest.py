@@ -1,4 +1,4 @@
-"""End-to-end test setup: a server process, and client_api clients connected to it.
+"""End-to-end test setup: a server process, and clients from the client package connected to it.
 
 On the Raspberry Pi the server is the real one (server/build/server), with the camera. On a Windows PC it is
 server_sim, run in WSL, which shares localhost with Windows. Choose another binary with --server, and pass it
@@ -26,12 +26,12 @@ import pytest
 REPOSITORY = Path(__file__).resolve().parents[1]
 TESTS = Path(__file__).resolve().parent
 
-# The repository, for client_api; and this folder, for proxy.py, whatever pytest's import mode.
+# The repository, for client; and this folder, for proxy.py, whatever pytest's import mode.
 for folder in (REPOSITORY, TESTS):
     if str(folder) not in sys.path:
         sys.path.insert(0, str(folder))
 
-from client_api import (ConnectionConfig, ControlClient, DataClient, Message, MessageClient,  # noqa: E402
+from client import (ConnectionConfig, ControlClient, DataClient, Message, MessageClient,  # noqa: E402
                         parse_status_text)
 from proxy import Proxy  # noqa: E402
 

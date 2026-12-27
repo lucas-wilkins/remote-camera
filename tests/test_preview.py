@@ -1,4 +1,4 @@
-"""End-to-end tests of the preview: client_api's PreviewClient and the preview commands against the server.
+"""End-to-end tests of the preview: the client package's PreviewClient and the preview commands against the server.
 
 On the Raspberry Pi these run against the real server and camera (./run_end_to_end_tests.sh); on a PC, against
 server_sim in WSL (py -3.13 -m pytest tests). Each test starts its own server.
@@ -11,9 +11,9 @@ from collections.abc import Callable
 
 import pytest
 
-from client_api import (CONNECTED, CommandError, ConnectionConfig, ConnectionEvent, ControlClient, DataClient,
+from client import (CONNECTED, CommandError, ConnectionConfig, ConnectionEvent, ControlClient, DataClient,
                         MessageEvent, MessageStatus, PreviewClient, PreviewFrame, TimeoutError)
-from client_api.protocol import JPEG_FOURCC
+from client.protocol import JPEG_FOURCC
 from conftest import TIMEOUT, Closeable, Collected, eventually, status
 
 PREVIEW_SIZE = (640, 480)

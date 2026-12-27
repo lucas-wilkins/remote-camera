@@ -1,4 +1,4 @@
-"""A data client program: receives frames with client_api's DataClient, and prints one JSON line per frame.
+"""A data client program: receives frames with the client package's DataClient, and prints one JSON line per frame.
 
 The integration tests run it as a separate process, so nothing quietly depends on the data client and the control
 client sharing a process. It runs until its standard input is closed, then closes the data client and exits.
@@ -22,7 +22,7 @@ REPOSITORY = Path(__file__).resolve().parents[1]
 if str(REPOSITORY) not in sys.path:
     sys.path.insert(0, str(REPOSITORY))
 
-from client_api import ConnectionConfig, DataClient, Frame, FrameFailed  # noqa: E402
+from client import ConnectionConfig, DataClient, Frame, FrameFailed  # noqa: E402
 
 
 def main() -> None:

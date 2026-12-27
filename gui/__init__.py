@@ -1,4 +1,4 @@
-"""Qt windows for the remote camera, built on client_api: a control window, a data window and a preview window.
+"""Qt windows for the remote camera, built on client: a control window, a data window and a preview window.
 
 From the repository root:
     python -m gui [--host ADDRESS]                  all three windows together

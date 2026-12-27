@@ -1,6 +1,6 @@
 # Wire Protocol, Version 1
 
-This is the byte-exact specification of the protocol between the remote-camera server and its clients. The server and the `client_api` package are both built from this document. Where it differs from [improvements.md](improvements.md) §3.4, this document wins; the differences are listed in §11.
+This is the byte-exact specification of the protocol between the remote-camera server and its clients. The server and the `client` package are both built from this document. Where it differs from [improvements.md](improvements.md) §3.4, this document wins; the differences are listed in §11.
 
 ## 1. General rules
 

@@ -11,8 +11,8 @@ from collections import deque
 from PySide6.QtGui import QCloseEvent, QImage
 from PySide6.QtWidgets import QApplication, QHBoxLayout, QLabel, QLineEdit, QPushButton, QVBoxLayout, QWidget
 
-from client_api import ConnectionConfig, ConnectionEvent, ListenerError, PreviewClient, PreviewFrame
-from client_api.qt import PreviewSignals
+from client import ConnectionConfig, ConnectionEvent, ListenerError, PreviewClient, PreviewFrame
+from client.qt import PreviewSignals
 
 from .common import ImageView, parse_host
 

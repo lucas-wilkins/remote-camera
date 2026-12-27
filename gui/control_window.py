@@ -11,9 +11,9 @@ from PySide6.QtGui import QCloseEvent, QDoubleValidator, QIntValidator
 from PySide6.QtWidgets import (QApplication, QFormLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QPushButton,
                                QVBoxLayout, QWidget)
 
-from client_api import (CommandHandle, ConnectionConfig, ConnectionEvent, ConnectionState, ControlClient, Message,
+from client import (CommandHandle, ConnectionConfig, ConnectionEvent, ConnectionState, ControlClient, Message,
                         RemoteCameraError, ReplacedError, SocketName)
-from client_api.qt import MessageSignals
+from client.qt import MessageSignals
 
 from .common import LogView, parse_host
 

@@ -44,7 +44,7 @@ From [server_design.md](server_design.md):
 | 5, 6. Data and control separate; one data client | The preview gets its own port, and may have several viewers, like the message port. |
 | 8. No network I/O on libcamera's thread | The completion callback only hands the buffer to the preview thread; encoding and sending happen there. |
 | 10. No copies of large frames | The encoder reads the mapped preview buffer directly; only the small JPEG is kept. |
-| 13. Few dependencies | JPEG adds libjpeg-turbo to the server (§5.5). Decoding in `client_api` uses OpenCV, which you use anyway, and only when asked for (§5.8). |
+| 13. Few dependencies | JPEG adds libjpeg-turbo to the server (§5.5). Decoding in `client` uses OpenCV, which you use anyway, and only when asked for (§5.8). |
 | 14. Crashing is not an option | Viewers can come and go, or stall, at any time without affecting anything else. A failed switch leaves the server running, as a lost camera does now. |
 
 **Buffers:** each switch closes the camera and opens it again in the other mode, so each switch frees the old buffers and makes new ones. Within a mode, buffers are still made once, at open, and never per frame or per capture. The switch uses the same close and open path that the camera is already reopened with after a loss, which the Pi checks already cycle without leaks.
@@ -150,9 +150,9 @@ Preview frames have no `image_id`: they aren't captures, and the server has no o
 
 ### 5.8 Client side
 
-- **`client_api/preview.py`:** `PreviewClient(config)` with `on_preview(listener)` and `wait_for_preview()`. It reconnects like the other clients and never acknowledges. Its queue holds only the newest frame. `PreviewFrame` holds the header fields and the JPEG bytes, and `to_bgr()` / `to_rgb()` decode them to numpy arrays with OpenCV (`cv2.imdecode`; decision 4). OpenCV is imported only when one of those is called, so programs that never decode don't need it; without it they raise an error saying OpenCV is needed. OpenCV's Python package needs only numpy, not Pillow.
+- **`client/preview.py`:** `PreviewClient(config)` with `on_preview(listener)` and `wait_for_preview()`. It reconnects like the other clients and never acknowledges. Its queue holds only the newest frame. `PreviewFrame` holds the header fields and the JPEG bytes, and `to_bgr()` / `to_rgb()` decode them to numpy arrays with OpenCV (`cv2.imdecode`; decision 4). OpenCV is imported only when one of those is called, so programs that never decode don't need it; without it they raise an error saying OpenCV is needed. OpenCV's Python package needs only numpy, not Pillow.
 - **`ControlClient`:** `preview_start()` and `preview_stop()`; `RemoteCamera` passes them on.
-- **`client_api/qt.py`:** `PreviewSignals`, relaying newest-frame-wins, never making the API wait for the GUI (unlike `DataSignals`).
+- **`client/qt.py`:** `PreviewSignals`, relaying newest-frame-wins, never making the API wait for the GUI (unlike `DataSignals`).
 - **`gui/preview_window.py`:** the live view, decoded with Qt's own JPEG support, showing the frame rate and the exposure and gain in use. It runs on its own (`python -m gui.preview_window --host …`) on any machine. The control window gets Start preview and Stop preview buttons.
 
 ## 6. Effect on what exists today
@@ -195,7 +195,7 @@ Each step builds and passes all existing tests before the next starts. Handoff n
 4. **Camera backend:** the preview mode in `CameraBackend`, `libcamera_backend.cpp` and the simulated camera; libjpeg-turbo in CMake.
 5. **`PreviewServer`,** with unit tests.
 6. **Wiring in `Main`:** the commands, the refusals, the messages, the `STATUS` line. Plus `server_sim` tests and the Pi-check group.
-7. **`client_api`:** `PreviewClient`, `PreviewFrame`, the control methods and `PreviewSignals`, tested against the fake server.
+7. **`client`:** `PreviewClient`, `PreviewFrame`, the control methods and `PreviewSignals`, tested against the fake server.
 8. **GUI:** the preview window and the control window's buttons, plus end-to-end tests.
 
 ## 9. Decisions made
@@ -203,6 +203,6 @@ Each step builds and passes all existing tests before the next starts. Handoff n
 1. **Preview sensor mode:** binned 2028×1520, with the same field of view as raw captures, at up to 40 fps.
 2. **Exposure and gain:** the same settings as captures. In preview mode the exposure is capped at the frame period and the gain raised to make up for it.
 3. **`PREVIEW_START` while raw frames are held:** refused until they are delivered.
-4. **Decoding JPEG in `client_api`:** with OpenCV, imported only when decoding is asked for.
+4. **Decoding JPEG in `client`:** with OpenCV, imported only when decoding is asked for.
 5. **Settling after a settings change:** the server throws away frames when exposure or gain has changed, in capture mode too, until one shows the new settings applied (at most 8, then an error). The number isn't fixed: on the Pi it depends on frames waiting in libcamera's pipeline, so a fixed 2 wasn't enough. This replaces the earlier rule that skipping them was the client's choice.
 6. **When to settle:** as soon as possible after the settings change, using free buffers only, with captures that arrive meanwhile accepted and waiting at most for the throwaway frames (§5.3, proposal).

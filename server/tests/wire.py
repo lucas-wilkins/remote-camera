@@ -1,7 +1,7 @@
 """The v1 protocol (docs/protocol.md) on raw sockets, for the server's own checks: test_sim.py and pi_checks.py.
 
 Standard library only, so it runs on the Pi and in WSL with nothing installed. It is deliberately not
-client_api: these checks test the server, and need to send things a proper client never would.
+the client package: these checks test the server, and need to send things a proper client never would.
 """
 
 from __future__ import annotations

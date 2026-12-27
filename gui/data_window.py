@@ -13,9 +13,9 @@ from PySide6.QtGui import QBrush, QCloseEvent, QColor
 from PySide6.QtWidgets import (QApplication, QCheckBox, QHBoxLayout, QLabel, QLineEdit, QListWidget,
                                QListWidgetItem, QPushButton, QSplitter, QVBoxLayout, QWidget)
 
-from client_api import (ConnectionConfig, ConnectionEvent, ConnectionState, DataClient, Frame, FrameFailed,
+from client import (ConnectionConfig, ConnectionEvent, ConnectionState, DataClient, Frame, FrameFailed,
                         ListenerError, UnsupportedFormatError)
-from client_api.qt import DataSignals
+from client.qt import DataSignals
 
 from .common import ImageView, display_array, parse_host, to_qimage
 

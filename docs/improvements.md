@@ -305,7 +305,7 @@ A camera that is attached late, or recovers after a fault, is then picked up wit
 
 ## 4. Client changes
 
-These are built into the new client API described in [client_plan.md](client_plan.md). The existing `client/` folder is left as it is. There are now two client roles. They may be one program or two, on one machine or two (principle 5), and each handles its own connections.
+These are built into the new client API described in [client_plan.md](client_plan.md). The old client was left as it was (it has since been removed, and the API is now in `client/`). There are now two client roles. They may be one program or two, on one machine or two (principle 5), and each handles its own connections.
 
 **Data client** (data socket only):
 - **Acknowledge once the frame is safe, and promptly.** "Safe" means the full `bytesused` has been received into memory the client owns, for example handed to its own queue. Acknowledging any earlier risks losing the frame. Acknowledging any later (after writing to disk, or after analysis) holds a camera buffer for longer, and stops the next frame being sent. Slow work belongs after the acknowledgement.
@@ -323,7 +323,7 @@ These are built into the new client API described in [client_plan.md](client_pla
 **Both:**
 - **Receive timeouts** (`sock.settimeout`) plus keepalive on all sockets. `TCP_NODELAY` on the data and control sockets.
 - A **reader for each socket the server sends on**, which parses headers with `struct`, checks magic and length limits, and hands complete items to the GUI or storage through a queue.
-- v1 support in the API's fake server (`client_api/tests/fake_server.py`), including holding frames until acknowledged and resending them. It is then a test double for the new protocol.
+- v1 support in the API's fake server (`client/tests/fake_server.py`), including holding frames until acknowledged and resending them. It is then a test double for the new protocol.
 
 ## 5. Suggested order
 

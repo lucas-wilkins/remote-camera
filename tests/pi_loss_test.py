@@ -5,7 +5,7 @@ Three parts, each a separate command:
 
   1. On the data machine (start it first; leave it running):
        python tests/pi_loss_test.py receive --host <pi> --out received.jsonl
-     Receives frames with client_api's DataClient and records each one. Every so often it drops its own data
+     Receives frames with the client package's DataClient and records each one. Every so often it drops its own data
      connection, so frames are cut off and resent. Stop it with Ctrl-C once the capture side has finished and
      it has gone quiet.
 
@@ -20,7 +20,7 @@ Three parts, each a separate command:
      Passes if every accepted frame was received exactly once, whole; a frame nobody was told about may only
      come from a capture whose reply was lost.
 
-Dropping connections uses client_api's internals on purpose (a test-only shortcut); applications never need to.
+Dropping connections uses the client package's internals on purpose (a test-only shortcut); applications never need to.
 """
 
 from __future__ import annotations
@@ -41,7 +41,7 @@ REPOSITORY = Path(__file__).resolve().parents[1]
 if str(REPOSITORY) not in sys.path:
     sys.path.insert(0, str(REPOSITORY))
 
-from client_api import (CommandError, ConnectionConfig, ControlClient, DataClient, Frame, FrameFailed,  # noqa: E402
+from client import (CommandError, ConnectionConfig, ControlClient, DataClient, Frame, FrameFailed,  # noqa: E402
                         NotConnectedError, parse_status_text)
 
 REPLY_TIMEOUT = 20.0

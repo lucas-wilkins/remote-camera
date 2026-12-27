@@ -9,7 +9,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtGui import QFont, QImage, QPixmap, QResizeEvent
 from PySide6.QtWidgets import QLabel, QSizePolicy, QTextEdit, QWidget
 
-from client_api import ConnectionConfig, ConnectionEvent, ConnectionState, Message, MessageEvent, MessageStatus
+from client import ConnectionConfig, ConnectionEvent, ConnectionState, Message, MessageEvent, MessageStatus
 
 # Most recent lines kept in a log view.
 LOG_LINES = 10_000

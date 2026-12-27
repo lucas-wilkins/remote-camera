@@ -2,13 +2,15 @@
 
 The goal is a clean Python API for the remote camera. It should listen for data and messages, raise events when they arrive, and send control commands. It must not depend on any GUI.
 
-The API is new code in a **`client_api/` folder** alongside `client/` and `server/`. Nothing in `client/` is changed. The API borrows ideas and code from `client/` by copying and fixing it, never by importing from it.
+The API is new code in a **`client_api/` folder** alongside the old `client/` and `server/`. Nothing in the old `client/` is changed. The API borrows ideas and code from it by copying and fixing it, never by importing from it.
+
+> **Since done:** the old client has been removed, and `client_api/` renamed `client/`. Below, `client/` names the API's folder, except in §1, where it means the old client (`simple_gui.py`, `read_raw.py`, `settings.py` and so on).
 
 The API talks only to the **v1 server**: the protocol specified in [protocol.md](protocol.md) and planned in [improvements.md](improvements.md) §3.4. It does not support today's protocol.
 
 It follows the server's principles in [server_design.md](server_design.md).
 
-## 1. What exists in `client/`, to copy from
+## 1. What existed in the old `client/`, to copy from
 
 These are reference material only.
 
@@ -38,7 +40,7 @@ These are reference material only.
 ## 3. Layout
 
 ```
-client_api/
+client/
   __init__.py        # public exports only
   protocol.py        # constants, struct formats, encode/decode (protocol.md v1)
   transport.py       # connect, recv_exact, keepalive, reconnect loop with backoff
@@ -46,7 +48,7 @@ client_api/
   messages.py        # MessageClient
   control.py         # ControlClient (uses a MessageClient internally for replies)
   data.py            # DataClient
-  frame.py           # Frame, raw unpacking (based on client/read_raw.py, fixed)
+  frame.py           # Frame, raw unpacking (based on the old client's read_raw.py, fixed)
   camera.py          # RemoteCamera = ControlClient + DataClient
   qt.py              # QObject with Qt signals, for GUIs; the only module that imports PySide6
   tests/
@@ -55,7 +57,7 @@ client_api/
     test_*.py        # pytest
 ```
 
-The API has its own `ConnectionConfig` (below) and doesn't use `client/settings.py`.
+The API has its own `ConnectionConfig` (below) and doesn't use the old client's `settings.py`.
 
 ## 4. API sketch
 
