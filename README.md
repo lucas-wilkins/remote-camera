@@ -1,98 +1,80 @@
 # remote-camera
 
-A server that runs on a Raspberry Pi with a camera (developed with the HQ camera, imx477), and a Python client API and Qt GUI for controlling it over the network. It takes full-resolution raw captures, delivered without loss, and also gives a low-resolution live preview for pointing and focusing.
+Get full-resolution raw images from a Raspberry Pi, remotely, over a network. It is designed for integration and automation, for getting physically useful values for scientific use, and for distributing over multiple machines in complex setups.
 
-## How it works
+You use it from Python, with the `client` API, and there is a simple Qt system for debugging in `gui/`.
 
-The server opens four TCP ports. Each does one job, and a program connects only to the ones it needs:
+Developed with the Raspberry Pi HQ camera (imx477) on a Raspberry Pi 3B+.
 
-| Port | Name | What it carries | Clients |
-|---|---|---|---|
-| 10001 | control | commands: capture, set exposure, set gain, status, start and stop the preview | one |
-| 10002 | message | replies to commands, and news: frames captured and delivered, camera lost or found, preview started or stopped | up to 8 |
-| 10003 | data | raw frames, each acknowledged by the client | one |
-| 10004 | preview | JPEG preview frames, newest first | up to 4 |
+## What it does
 
-So the parts can run on different machines. For example, a laptop can send commands, a workstation with lots of disk can receive the raw frames, and someone at the camera can watch the preview on a third machine. All of them can also run in one program.
+- **Raw images with the values you need to use them:** each capture is the sensor's own 12-bit values (4056×3040, Bayer), with no processing, delivered as a numpy array. With it come the exposure time and analogue gain the camera actually used (which can differ slightly from what was asked for), the frame duration, and a timestamp.
+- **Settings you can trust:** after a change of exposure or gain, the next capture is taken with the new settings. The server waits until the camera confirms they are in use.
+- **No lost frames:** a frame stays on the Pi until the receiving computer confirms it has it, and is sent again if the connection drops. If frames can't be sent fast enough, further captures are refused with an error, never dropped.
+- **Built for automation:** every command gets a reply, success or the reason it failed, and everything that happens to a frame is reported as a message your program can act on. Connections that drop are noticed and restored by themselves, on both sides.
+- **Spread over several machines:** commands, raw frames, messages and the preview each have their own network connection, so each can be handled by a different computer. For example, an experiment controller sends commands, a storage machine receives the frames, and any number of programs log the messages. One program can also do all of it.
+- **A live preview, for setting up:** about 40 frames a second at 640×480 JPEG, with the same field of view as a capture, for pointing and focusing the camera. Raw captures are paused while it runs.
 
-- **Raw frames aren't lost.** Each frame stays in the camera's buffer until the data client acknowledges it. If the data connection drops, even partway through a frame, the frame is sent again from the start when a data client reconnects. While no data client is connected, frames wait at the server. When every buffer is waiting, further captures are refused with an error, so nothing is ever dropped.
-- **Clients reconnect on their own.** The server and the clients notice dead connections, and each port recovers independently: losing the control client doesn't affect the data port, and the other way round.
-- **Exposure and gain** apply to the captures after them. The server takes throwaway frames until the camera confirms the new settings are in use, and each frame reports the exposure and gain it was actually taken with.
-- **Preview mode** runs the camera continuously at about 40 fps (640×480 JPEG, same field of view as a capture). Captures are refused while it runs. Exposures longer than 25 ms are previewed at 25 ms with the gain raised to match, so the preview is as bright as a capture would be.
+## Running the server on the Pi
 
-The wire protocol is specified in [docs/protocol.md](docs/protocol.md), and the reasons behind the design are in [docs/server_design.md](docs/server_design.md).
-
-| Folder | What it is |
-|---|---|
-| `server/` | the C++ server (libcamera) |
-| `client/` | the Python client API |
-| `gui/` | Qt windows built on the API |
-| `tests/` | end-to-end tests of the API against the server |
-| `docs/` | the protocol, design notes and plans |
-
-## 1. Starting the server on the Pi
-
-Install the build tools and libraries (Raspberry Pi OS):
+The server is a program in this repository that has to be built on the Pi first (see [Building the server](#building-the-server)). Once built, start it from the repository's folder:
 
 ```
-sudo apt install cmake g++ pkg-config libcamera-dev libturbojpeg0-dev
-```
-
-Clone the repository to `~/remote-camera`, then from there:
-
-```
-bash remote_update.sh
-```
-
-This pulls the latest code, builds the server in `server/build`, and starts it. To build and start it by hand instead:
-
-```
-cmake -S server -B server/build
-cmake --build server/build --target server
 server/build/server
 ```
 
-The server listens on ports 10001–10004. To use others: `server/build/server -c 10001 -m 10002 -d 10003 -p 10004`.
+It listens on ports 10001 to 10004 (see [Ports](#ports)). To use other ports: `server/build/server -c 10001 -m 10002 -d 10003 -p 10004`.
 
-- If the camera is missing or in use by another program, the server still starts, reports "no camera", and tries again every 3 s.
-- **Ctrl-C** (or SIGTERM) waits until every frame already captured has been delivered, then exits. Press Ctrl-C again to exit straight away; the server lists the frames it is leaving behind.
+To stop it, press **Ctrl-C**. It first finishes sending any frames already taken, then exits. Press Ctrl-C a second time to exit straight away; it lists any frames left unsent.
 
-## 2. A quick preview with the GUI
+If the camera isn't connected, or another program is using it, the server still starts, reports that it has no camera, and keeps trying to open it every 3 s.
 
-On any machine that can reach the Pi, with Python 3.11 or later and PySide6 and numpy installed (`pip install PySide6 numpy`), from the repository root:
+### Building the server
 
-```
-python -m gui --host <pi-address>
-```
-
-This opens three windows:
-
-- **Camera Control:** sends commands, and shows every message from the server.
-- **Camera Data:** shows the raw frames received.
-- **Camera Preview:** the live view.
-
-Click **Connect** in each window, then **Start preview** in the control window. The preview window shows the live view, with the frame rate and the exposure and gain in use. Set exposure and Set gain change the preview too. When you're done, click **Stop preview**; **Capture** then takes a raw frame, which appears in the data window.
-
-Each window also runs on its own, on whichever machine needs it:
+On Raspberry Pi OS, install the tools and libraries once:
 
 ```
-python -m gui.control_window --host <pi-address>
-python -m gui.data_window --host <pi-address>
-python -m gui.preview_window --host <pi-address>
+sudo apt install git cmake g++ pkg-config libcamera-dev libturbojpeg0-dev
 ```
 
-## 3. Using the API
+Then get the code into `~/remote-camera` and build it:
 
-The API is the `client` package. It needs Python 3.11 or later and numpy. Run your program from the repository root, or put the repository root on `PYTHONPATH`, so that `import client` finds it.
+```
+git clone <repository-url> ~/remote-camera
+cd ~/remote-camera
+cmake -S server -B server/build
+cmake --build server/build --target server
+```
 
-There is one class per port: `ControlClient`, `MessageClient`, `DataClient` and `PreviewClient`. `RemoteCamera` is a `ControlClient` and a `DataClient` together, for a program that both captures and receives. Every client connects in the background, reconnects by itself, and is closed with `close()` or by leaving a `with` block.
+After the first clone, `remote_update.sh` does the rest in one go: it pulls the latest code, builds it, and starts the server. Run it from the repository's folder:
 
-**Capture a frame and receive it:**
+```
+cd ~/remote-camera
+bash remote_update.sh
+```
+
+## Using the Python API
+
+The API is the `client` package in this repository. It needs Python 3.11 or later and numpy. Run your program from the repository's folder, or add that folder to `PYTHONPATH`, so that `import client` finds it.
+
+There is one client for each connection, so each part of a setup can run wherever it is needed:
+
+| Client | What it does |
+|---|---|
+| `ControlClient` | sends commands, and gets their replies and every message |
+| `DataClient` | receives raw frames |
+| `MessageClient` | listens to messages only |
+| `PreviewClient` | receives preview frames |
+| `RemoteCamera` | a `ControlClient` and a `DataClient` together, for one program that does both |
+
+Each one connects in the background, reconnects by itself, and is closed with `close()` or at the end of a `with` block.
+
+### Take an image
 
 ```python
 from client import ConnectionConfig, RemoteCamera
 
-config = ConnectionConfig(host="192.168.1.9")
+config = ConnectionConfig(host="<pi-address>")
 
 with RemoteCamera(config) as cam:
     cam.wait_connected(10)
@@ -100,57 +82,110 @@ with RemoteCamera(config) as cam:
     cam.control.set_exposure(20_000).result(10)   # microseconds
     cam.control.set_gain(2.0).result(10)
 
-    cam.control.capture(image_id=1).result(10)    # the OK reply: the capture was accepted
+    cam.control.capture(image_id=1).result(10)
     frame = cam.data.wait_for_frame(image_id=1, timeout=30)
 
-    pixels = frame.to_array()                     # (height, width) uint16 raw Bayer values
-    print(frame.exposure, frame.gain, frame.bayer_order, pixels.mean())
+pixels = frame.to_array()                         # (3040, 4056) uint16, raw Bayer values
+print(frame.exposure, frame.gain, frame.timestamp, frame.bayer_order)
 ```
 
-- Commands return a handle at once; `.result(timeout)` waits for the server's reply. An error reply, such as a refused capture, raises `CommandError` with the server's text.
-- `image_id` is your own label for a capture. The server only passes it back with the frame and its messages.
+- Each command returns straight away. `.result(timeout)` waits for the server's reply, and raises `CommandError` with the server's reason if it refused, for example because every buffer is still waiting to be sent.
+- `image_id` is your own label for the capture, such as a step number in an experiment. It comes back with the frame and with every message about it, so you can match them up.
+- `frame.exposure` (µs) and `frame.gain` are the values the camera actually used; `frame.timestamp` is when the frame was taken, in ns since the Unix epoch.
 
-**Receive frames as they arrive,** for example on the machine that stores them:
+### Receive frames on another machine
+
+The program that sends commands and the one that receives frames don't have to be the same, or on the same computer. A receiver on its own:
 
 ```python
 from client import ConnectionConfig, DataClient
 
-data = DataClient(ConnectionConfig(host="192.168.1.9"))
-data.on_frame(lambda frame: frame.to_array().tofile(f"frame_{frame.image_id}.raw"))
+def save(frame):
+    frame.to_array().tofile(f"image_{frame.image_id}.raw")
+
+data = DataClient(ConnectionConfig(host="<pi-address>"))
+data.on_frame(save)
 data.start()
 ```
 
-A frame is acknowledged only once the API has it, and a slow listener makes the server hold later frames back rather than drop them.
+`save` is called for every frame, in the order they were taken. If it is slow, the server holds the next frames back until it catches up; none are dropped.
 
-**Listen to messages,** without sending commands:
+### Follow what happens
 
 ```python
 from client import ConnectionConfig, MessageClient
 
-messages = MessageClient(ConnectionConfig(host="192.168.1.9"))
+messages = MessageClient(ConnectionConfig(host="<pi-address>"))
 messages.on_message(lambda message: print(message.status.name, message.event.name, message.text))
 messages.start()
 ```
 
-A `ControlClient` receives the same messages, through `cam.control.on_message(...)`.
+This gets the replies to every client's commands, and events such as a frame captured or delivered, the camera lost or found, and the preview started or stopped. `message.event` says which, so a program can act on it, for example by starting the next step once `FRAME_DELIVERED` arrives. A `ControlClient`, such as `cam.control`, gets the same messages with `on_message`.
 
-**Watch the preview:**
+### Use the preview to set up
 
 ```python
 from client import ConnectionConfig, ControlClient, PreviewClient
 
-config = ConnectionConfig(host="192.168.1.9")
+config = ConnectionConfig(host="<pi-address>")
 
 with ControlClient(config) as control, PreviewClient(config) as preview:
     control.wait_connected(10)
     control.preview_start().result(10)
 
-    frame = preview.wait_for_preview(timeout=10)   # the newest frame
-    image = frame.to_bgr()                         # needs OpenCV: pip install opencv-python
+    frame = preview.wait_for_preview(timeout=10)  # the newest frame
+    image = frame.to_bgr()                        # (480, 640, 3); needs OpenCV: pip install opencv-python
 
     control.preview_stop().result(30)
 ```
 
-Only the newest preview frame is ever kept, so a slow program skips frames rather than falling behind. `frame.jpeg` holds the JPEG bytes, if you'd rather decode them some other way.
+`frame.jpeg` holds the JPEG bytes, if you'd rather decode them yourself. A preview client only ever gets the newest frame, so a slow program skips frames rather than falling behind. Up to four can watch at once. Captures are refused until the preview is stopped.
 
-**In a Qt program,** `client.qt` relays each client's events as Qt signals on the GUI thread: `MessageSignals`, `DataSignals`, `PreviewSignals` and `CameraSignals`. The windows in `gui/` show how to use them.
+### In a Qt program
+
+`client.qt` turns each client's events into Qt signals, delivered on the GUI thread: `MessageSignals`, `DataSignals`, `PreviewSignals` and `CameraSignals`. The windows in `gui/` use them.
+
+## Checking things with the GUI
+
+The windows in `gui/` are a simple way to check the camera and the connection by hand: see the preview, try settings, take a test capture, and watch what the server reports. On the computer running them you need Python 3.11 or later, with PySide6 and numpy:
+
+```
+pip install PySide6 numpy
+```
+
+From the repository's folder, run:
+
+```
+python -m gui --host <pi-address>
+```
+
+Three windows open: **Camera Control**, **Camera Data** and **Camera Preview**. Then:
+
+1. Click **Connect** in each window.
+2. In Camera Control, click **Start preview**. The live view appears in Camera Preview, with the frame rate and the exposure and gain in use.
+3. Change **Exposure** or **Gain** and click Set exposure or Set gain; the preview follows.
+4. Click **Stop preview**.
+5. Click **Capture**. The raw frame appears in Camera Data, with its settings and pixel statistics.
+
+Camera Control logs every reply and message from the server. Each window can also run on its own, on whichever computer needs it:
+
+```
+python -m gui.control_window --host <pi-address>
+python -m gui.data_window --host <pi-address>
+python -m gui.preview_window --host <pi-address>
+```
+
+## Ports
+
+| Port | Used for | Clients at once |
+|---|---|---|
+| 10001 | commands | 1 (a new one replaces the old) |
+| 10002 | replies and messages | up to 8 |
+| 10003 | raw frames | 1 (a new one replaces the old) |
+| 10004 | preview frames | up to 4 |
+
+## More
+
+- [docs/protocol.md](docs/protocol.md): the network protocol, byte by byte, for writing a client in another language.
+- [docs/server_design.md](docs/server_design.md): why the server works the way it does.
+- Tests: `run_all_tests.sh` on the Pi runs the server's tests, the hardware checks and the end-to-end tests.
