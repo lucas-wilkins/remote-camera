@@ -21,6 +21,9 @@ HELLO_MAGIC = 0x4D414352  # b"RCAM"
 IMAGE_MAGIC = 0x474D4952  # b"RIMG"
 ACK_MAGIC = 0x4B434152    # b"RACK"
 GOODBYE_MAGIC = 0x45594252  # b"RBYE"
+PREVIEW_MAGIC = 0x57565052  # b"RPVW"
+
+JPEG_FOURCC = 0x4745504A    # b"JPEG", PreviewHeader.pixel_format
 
 PROTOCOL_VERSION = 1
 
@@ -29,6 +32,7 @@ class Role(IntEnum):
     CONTROL = 0
     MESSAGE = 1
     DATA = 2
+    PREVIEW = 3
 
 
 class ControlType(IntEnum):
@@ -36,6 +40,8 @@ class ControlType(IntEnum):
     CAPTURE = 1
     SET_EXPOSURE = 2
     SET_GAIN = 3
+    PREVIEW_START = 4
+    PREVIEW_STOP = 5
 
 
 class MessageStatus(IntEnum):
@@ -51,6 +57,8 @@ class MessageEvent(IntEnum):
     FRAME_FAILED = 3
     CAMERA_AVAILABLE = 4
     CAMERA_UNAVAILABLE = 5
+    PREVIEW_STARTED = 6
+    PREVIEW_STOPPED = 7
 
 
 class FrameStatus(IntEnum):
@@ -71,6 +79,8 @@ MAX_MESSAGE_CLIENTS = 8
 MAX_QUEUED_MESSAGES = 1000
 HANDSHAKE_TIMEOUT = 5.0
 MAX_FRAME_BYTES = 256 * 1024 * 1024
+MAX_PREVIEW_CLIENTS = 4
+MAX_PREVIEW_BYTES = 4 * 1024 * 1024
 
 MAX_UINT32 = 2**32 - 1
 MAX_UINT64 = 2**64 - 1
@@ -84,6 +94,7 @@ MESSAGE_HEADER = struct.Struct("<QIQQBBI")        # 34 bytes
 IMAGE_HEADER = struct.Struct("<IQQBHQIqqfIIIIQ")  # 79 bytes
 DATA_ACK = struct.Struct("<I")                    # 4 bytes
 GOODBYE = struct.Struct("<IBQ")                   # 13 bytes
+PREVIEW_HEADER = struct.Struct("<IQQqfIIII")      # 48 bytes
 MAGIC = struct.Struct("<I")                       # the first 4 bytes of every struct
 
 ACK_BYTES: bytes = DATA_ACK.pack(ACK_MAGIC)
@@ -236,6 +247,14 @@ def encode_set_gain(request_id: int, gain: float) -> bytes:
     return encode_control(ControlType.SET_GAIN, request_id, gain_payload(gain))
 
 
+def encode_preview_start(request_id: int) -> bytes:
+    return encode_control(ControlType.PREVIEW_START, request_id)
+
+
+def encode_preview_stop(request_id: int) -> bytes:
+    return encode_control(ControlType.PREVIEW_STOP, request_id)
+
+
 # --- Message frames (protocol.md §5) ---------------------------------------------
 
 @dataclass(frozen=True)
@@ -322,6 +341,37 @@ class ImageHeader:
         return cls(image_id, frame_seq, decode_enum(FrameStatus, status, "frame status"), attempt, timestamp,
                    bytesused, frame_duration, exposure, analogue_gain, width, height, stride, pixel_format,
                    format_modifier)
+
+
+# --- Preview frames (protocol.md §7) ------------------------------------------------
+
+@dataclass(frozen=True)
+class PreviewHeader:
+    preview_seq: int
+    timestamp: int         # ns since the Unix epoch, 0 if unknown
+    exposure: int          # µs, 0 if unknown
+    analogue_gain: float   # 0 if unknown
+    width: int
+    height: int
+    pixel_format: int      # fourcc, JPEG_FOURCC
+    length: int            # JPEG bytes that follow
+
+    def pack(self) -> bytes:
+        return PREVIEW_HEADER.pack(PREVIEW_MAGIC, self.preview_seq, self.timestamp, self.exposure,
+                                   self.analogue_gain, self.width, self.height, self.pixel_format, self.length)
+
+    @classmethod
+    def unpack(cls, data: bytes) -> "PreviewHeader":
+        (magic, preview_seq, timestamp, exposure, analogue_gain, width, height, pixel_format,
+         length) = PREVIEW_HEADER.unpack(data)
+
+        if magic != PREVIEW_MAGIC:
+            raise ProtocolError(f"bad preview header magic 0x{magic:08X}: preview stream out of sync")
+
+        if length > MAX_PREVIEW_BYTES:
+            raise ProtocolError(f"preview frame of {length} bytes is over {MAX_PREVIEW_BYTES}")
+
+        return cls(preview_seq, timestamp, exposure, analogue_gain, width, height, pixel_format, length)
 
 
 # --- STATUS reply text (protocol.md §4.5) ------------------------------------------

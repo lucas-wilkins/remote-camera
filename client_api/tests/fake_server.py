@@ -1,8 +1,9 @@
 """A fake v1 server, built on client_api.protocol, for testing the API without a camera.
 
 It speaks protocol.md: the handshake on all ports, framed control commands, broadcast
-messages to up to 8 message clients, and frames held until acknowledged and resent after
-a reconnect. Frames are small synthetic 12-bit packed Bayer images whose pixels can be
+messages to up to 8 message clients, frames held until acknowledged and resent after
+a reconnect, and preview mode, with preview frames (whatever bytes a test publishes) sent
+newest-first to up to 4 preview clients. Frames are small synthetic 12-bit packed Bayer images whose pixels can be
 predicted with ``expected_pixels(frame_seq)``.
 
 Faults can be injected: cut the data connection partway through a frame, lose an
@@ -23,13 +24,17 @@ import numpy as np
 import numpy.typing as npt
 
 from client_api.frame import MIPI_CSI2_PACKED, fourcc
-from client_api.protocol import (ACK_MAGIC, CONTROL_HEADER, DATA_ACK, HELLO, HELLO_MAGIC, MAX_CONTROL_PAYLOAD,
-                                 MAX_EXPOSURE_US, MAX_MESSAGE_CLIENTS, MAX_QUEUED_MESSAGES, PROTOCOL_VERSION,
-                                 ControlHeader, ControlType, FrameStatus, Goodbye, GoodbyeReason, ImageHeader,
-                                 MessageEvent, MessageStatus, Role, encode_message)
+from client_api.protocol import (ACK_MAGIC, CONTROL_HEADER, DATA_ACK, HELLO, HELLO_MAGIC, JPEG_FOURCC,
+                                 MAX_CONTROL_PAYLOAD, MAX_EXPOSURE_US, MAX_MESSAGE_CLIENTS, MAX_PREVIEW_CLIENTS,
+                                 MAX_QUEUED_MESSAGES, PROTOCOL_VERSION, ControlHeader, ControlType, FrameStatus,
+                                 Goodbye, GoodbyeReason, ImageHeader, MessageEvent, MessageStatus, PreviewHeader,
+                                 Role, encode_message)
 from client_api.transport import ConnectionConfig
 
 POLL = 0.05
+
+# The preview's frame period: longer exposures are cut to this and the gain raised (protocol.md §7.3).
+PREVIEW_FRAME_US = 25000
 
 Pixels = npt.NDArray[np.uint16]
 
@@ -148,6 +153,55 @@ class _MessageConn:
             _close(self.sock)
 
 
+class _PreviewConn:
+    """One preview client: only the newest frame waits to be sent, by its own sender thread."""
+
+    def __init__(self, server: "FakeServer", sock: socket.socket, client_id: int) -> None:
+        self.server = server
+        self.sock = sock
+        self.client_id = client_id
+
+        self.latest: bytes | None = None
+        self.cond = threading.Condition()
+        self.alive = True
+
+        self.thread = threading.Thread(target=self._run, name="fake-preview-send", daemon=True)
+
+    def put(self, data: bytes) -> None:
+        with self.cond:
+            self.latest = data
+            self.cond.notify()
+
+    def kill(self) -> None:
+        with self.cond:
+            self.alive = False
+            self.cond.notify()
+
+        _close(self.sock)
+
+    def _run(self) -> None:
+
+        try:
+            while True:
+
+                with self.cond:
+                    while self.alive and self.latest is None and self.server.running:
+                        self.cond.wait(POLL)
+                    if not self.alive or not self.server.running or self.latest is None:
+                        return
+                    data = self.latest
+                    self.latest = None
+
+                self.sock.sendall(data)
+
+        except OSError:
+            pass
+
+        finally:
+            self.server._remove_preview_conn(self)
+            _close(self.sock)
+
+
 class FakeServer:
 
     def __init__(self, *, width: int = 64, height: int = 4, stride: int = 128, buffers: int = 4,
@@ -169,6 +223,11 @@ class FakeServer:
         self._message_conns: list[_MessageConn] = []
         self._data_sock: socket.socket | None = None
         self._data_client_id = 0
+        self._preview_conns: list[_PreviewConn] = []
+
+        # Preview mode, and the next preview frame's number.
+        self.preview_running = False
+        self._preview_seq = 0
 
         # Held while a frame is written, so a Goodbye only ever goes between frames, as on the real server.
         self._data_write_lock = threading.Lock()
@@ -230,6 +289,9 @@ class FakeServer:
         for conn in list(self._message_conns):
             conn.kill()
 
+        for preview_conn in list(self._preview_conns):
+            preview_conn.kill()
+
         if self._data_sock is not None:
             _close(self._data_sock)
 
@@ -247,7 +309,7 @@ class FakeServer:
     def config(self, **overrides: Any) -> ConnectionConfig:
         config = ConnectionConfig(host="127.0.0.1", control_port=self.port(Role.CONTROL),
                                   message_port=self.port(Role.MESSAGE), data_port=self.port(Role.DATA),
-                                  backoff=(0.01, 0.05), connect_timeout=2.0)
+                                  preview_port=self.port(Role.PREVIEW), backoff=(0.01, 0.05), connect_timeout=2.0)
 
         return dataclasses.replace(config, **overrides)
 
@@ -294,6 +356,60 @@ class FakeServer:
 
         if sock is not None:
             _close(sock)
+
+    def publish_preview(self, jpeg: bytes, width: int = 640, height: int = 480) -> int | None:
+        """Send a preview frame to every preview client, as the camera would in preview mode.
+
+        Does nothing in capture mode, as on the real server. Returns the frame's preview_seq, or None.
+        """
+
+        with self._lock:
+            if not self.preview_running:
+                return None
+
+            seq = self._preview_seq
+            self._preview_seq += 1
+            conns = list(self._preview_conns)
+
+        exposure, gain = self.preview_settings()
+        header = PreviewHeader(preview_seq=seq, timestamp=time.time_ns(), exposure=exposure, analogue_gain=gain,
+                               width=width, height=height, pixel_format=JPEG_FOURCC, length=len(jpeg))
+        data = header.pack() + jpeg
+
+        for conn in conns:
+            conn.put(data)
+
+        return seq
+
+    def send_raw_preview(self, data: bytes) -> None:
+        """Send these bytes to every preview client as they are, to break the stream on purpose."""
+
+        with self._lock:
+            conns = list(self._preview_conns)
+
+        for conn in conns:
+            conn.put(data)
+
+    def preview_settings(self) -> tuple[int, float]:
+        """The exposure and gain a preview frame is taken with: capped exposure, gain raised to match."""
+
+        if self.exposure_us <= PREVIEW_FRAME_US:
+            return self.exposure_us, self.gain
+
+        return PREVIEW_FRAME_US, self.gain * self.exposure_us / PREVIEW_FRAME_US
+
+    def preview_client_count(self) -> int:
+        with self._lock:
+            return len(self._preview_conns)
+
+    def drop_previews(self) -> None:
+        """Close every preview connection, as a network failure would."""
+
+        with self._lock:
+            conns = list(self._preview_conns)
+
+        for conn in conns:
+            _close(conn.sock)
 
     def message_client_count(self) -> int:
         with self._lock:
@@ -348,6 +464,8 @@ class FakeServer:
                 self._admit_control(sock, client_id)
             elif role == Role.MESSAGE:
                 self._admit_message(sock, client_id)
+            elif role == Role.PREVIEW:
+                self._admit_preview(sock, client_id)
             else:
                 self._admit_data(sock, client_id)
 
@@ -394,9 +512,40 @@ class FakeServer:
         for old in to_close:
             old.kill()
 
-        # The camera state always comes first (protocol.md §5.3).
+        # The camera state always comes first, then the mode if previewing (protocol.md §5.3).
         conn.put(encode_message("Camera available", MessageStatus.INFO, MessageEvent.CAMERA_AVAILABLE))
+
+        if self.preview_running:
+            conn.put(encode_message("Preview started", MessageStatus.INFO, MessageEvent.PREVIEW_STARTED))
+
         conn.thread.start()
+
+    def _admit_preview(self, sock: socket.socket, client_id: int) -> None:
+
+        conn = _PreviewConn(self, sock, client_id)
+        to_close: list[_PreviewConn] = []
+
+        # Replace a connection with the same client_id; make room if the limit is reached (protocol.md §3.3).
+        with self._lock:
+            for existing in list(self._preview_conns):
+                if existing.client_id == client_id:
+                    to_close.append(existing)
+                    self._preview_conns.remove(existing)
+
+            while len(self._preview_conns) >= MAX_PREVIEW_CLIENTS:
+                to_close.append(self._preview_conns.pop(0))
+
+            self._preview_conns.append(conn)
+
+        for old in to_close:
+            old.kill()
+
+        conn.thread.start()
+
+    def _remove_preview_conn(self, conn: _PreviewConn) -> None:
+        with self._lock:
+            if conn in self._preview_conns:
+                self._preview_conns.remove(conn)
 
     def _remove_message_conn(self, conn: _MessageConn) -> None:
         with self._lock:
@@ -492,7 +641,7 @@ class FakeServer:
 
         request_id = header.request_id
         expected = {ControlType.STATUS: 0, ControlType.CAPTURE: 8, ControlType.SET_EXPOSURE: 8,
-                    ControlType.SET_GAIN: 4}
+                    ControlType.SET_GAIN: 4, ControlType.PREVIEW_START: 0, ControlType.PREVIEW_STOP: 0}
 
         try:
             command = ControlType(header.type)
@@ -520,9 +669,49 @@ class FakeServer:
             self.gain = gain
             self._reply(client_id, request_id, MessageStatus.OK, f"Gain set to {gain}")
 
+        elif command == ControlType.PREVIEW_START:
+            self._preview_start(client_id, request_id)
+
+        elif command == ControlType.PREVIEW_STOP:
+            self._preview_stop(client_id, request_id)
+
         else:
             (image_id,) = struct.unpack("<Q", payload)
             self._capture(client_id, request_id, image_id)
+
+    def _preview_start(self, client_id: int, request_id: int) -> None:
+
+        with self._lock:
+            already = self.preview_running
+            pending = len(self._pending)
+            if not already and not pending:
+                self.preview_running = True
+
+        if already:
+            self._reply(client_id, request_id, MessageStatus.OK, "Preview already running")
+            return
+
+        if pending:
+            self._reply(client_id, request_id, MessageStatus.ERROR,
+                        f"Preview refused: {pending} raw frames not yet delivered")
+            return
+
+        # The reply first, then the event (protocol.md §7.2).
+        self._reply(client_id, request_id, MessageStatus.OK, "Preview started")
+        self.push_message("Preview started", MessageStatus.INFO, MessageEvent.PREVIEW_STARTED)
+
+    def _preview_stop(self, client_id: int, request_id: int) -> None:
+
+        with self._lock:
+            was_running = self.preview_running
+            self.preview_running = False
+
+        if not was_running:
+            self._reply(client_id, request_id, MessageStatus.OK, "Preview not running")
+            return
+
+        self._reply(client_id, request_id, MessageStatus.OK, "Preview stopped")
+        self.push_message("Preview stopped", MessageStatus.INFO, MessageEvent.PREVIEW_STOPPED)
 
     def _status_text(self) -> str:
 
@@ -530,17 +719,25 @@ class FakeServer:
             pending = len(self._pending)
             in_flight = 1 if self._pending and self._pending[0].sends and self._data_sock else 0
             data_client = "connected" if self._data_sock is not None else "disconnected"
+            mode = "preview" if self.preview_running else "capture"
+            preview_clients = len(self._preview_conns)
 
         return "\n".join([
             "camera: available", f"exposure_us: {self.exposure_us}", f"gain: {self.gain}",
             f"buffers_total: {self.buffers}", f"buffers_free: {self.buffers - pending}", "capturing: 0",
             f"ready: {pending - in_flight}", f"in_flight: {in_flight}", f"data_client: {data_client}",
+            f"mode: {mode}", f"preview_clients: {preview_clients}", "preview_fps: 0.0",
         ])
 
     def _capture(self, client_id: int, request_id: int, image_id: int) -> None:
 
         if self.reject_reason is not None:
             self._reply(client_id, request_id, MessageStatus.ERROR, self.reject_reason, image_id=image_id)
+            return
+
+        if self.preview_running:
+            self._reply(client_id, request_id, MessageStatus.ERROR, "Capture refused: preview running",
+                        image_id=image_id)
             return
 
         with self._lock:

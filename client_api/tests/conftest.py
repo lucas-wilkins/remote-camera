@@ -5,7 +5,7 @@ from typing import Protocol
 
 import pytest
 
-from client_api import ControlClient, DataClient, Message, MessageClient
+from client_api import ControlClient, DataClient, Message, MessageClient, PreviewClient
 from client_api.tests.fake_server import FakeServer
 
 
@@ -78,6 +78,19 @@ def make_data(server: FakeServer, to_close: list[Closeable]) -> Callable[[int], 
 
     def make(queue_size: int) -> DataClient:
         client = DataClient(server.config(), queue_size=queue_size)
+        to_close.append(client)
+
+        return client
+
+    return make
+
+
+@pytest.fixture
+def make_preview(server: FakeServer, to_close: list[Closeable]) -> Callable[[], PreviewClient]:
+    """Make a PreviewClient. It isn't started, so listeners can be added first."""
+
+    def make() -> PreviewClient:
+        client = PreviewClient(server.config())
         to_close.append(client)
 
         return client

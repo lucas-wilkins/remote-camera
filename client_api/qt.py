@@ -21,6 +21,9 @@ without limit. Other events don't wait.
 the GUI thread: the dispatcher may be waiting for the GUI thread, and closing the client alone would wait
 for the dispatcher. Frames the client still hands out after ``close()`` are not emitted.
 
+**Preview frames never wait.** ``PreviewSignals`` keeps only the newest preview frame: while the GUI thread
+is busy, a newer frame replaces the one waiting, and the API is never held up by the GUI.
+
 This is the only module in client_api that imports PySide6.
 """
 
@@ -35,11 +38,12 @@ from .data import DataClient
 from .events import ConnectionEvent, ListenerError, Message, Subscription
 from .frame import Frame, FrameFailed
 from .messages import MessageClient
+from .preview import PreviewClient, PreviewFrame
 
 # How often a dispatcher waiting for the GUI thread checks whether the adapter has been closed.
 CLOSE_POLL_S = 0.1
 
-Relayed = Message | Frame | FrameFailed | ConnectionEvent | ListenerError
+Relayed = Message | Frame | FrameFailed | PreviewFrame | ConnectionEvent | ListenerError
 
 
 @dataclass(frozen=True)
@@ -182,6 +186,61 @@ class DataSignals(_Relay):
             self.frame.emit(item)
         elif isinstance(item, FrameFailed):
             self.frame_failed.emit(item)
+        elif isinstance(item, ConnectionEvent):
+            self.connection.emit(item)
+        elif isinstance(item, ListenerError):
+            self.listener_error.emit(item)
+
+
+class PreviewSignals(_Relay):
+    """Qt signals for a PreviewClient's events. Only the newest preview frame is emitted (see the module notes)."""
+
+    preview = Signal(PreviewFrame)
+    connection = Signal(ConnectionEvent)
+    listener_error = Signal(ListenerError)
+
+    def __init__(self, client: PreviewClient, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+
+        self.client: PreviewClient = client
+
+        # The newest frame not yet emitted, and whether a delivery for it is on its way to the GUI thread.
+        self._lock = threading.Lock()
+        self._latest: PreviewFrame | None = None
+
+        self._subscribe(client.on_preview(self._relay_newest))
+        self._subscribe(client.on_connection(self._relay))
+        self._subscribe(client.on_error(self._relay))
+
+    def close(self) -> None:
+        """Stop relaying, then close the client."""
+
+        super().close()
+
+        self.client.close()
+
+    def _relay_newest(self, frame: PreviewFrame) -> None:
+        """Runs on the dispatcher thread: replace the waiting frame; post a delivery only if none is on its way."""
+
+        with self._lock:
+            already_posted = self._latest is not None
+            self._latest = frame
+
+        if not already_posted:
+            self._relay(frame)
+
+    def _emit(self, item: Relayed) -> None:
+
+        if isinstance(item, PreviewFrame):
+
+            # Emit whatever is newest now, which may be newer than the frame this delivery was posted for.
+            with self._lock:
+                frame = self._latest
+                self._latest = None
+
+            if frame is not None:
+                self.preview.emit(frame)
+
         elif isinstance(item, ConnectionEvent):
             self.connection.emit(item)
         elif isinstance(item, ListenerError):

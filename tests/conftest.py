@@ -185,7 +185,7 @@ def server(request: pytest.FixtureRequest) -> Iterator[ServerProcess]:
 @pytest.fixture
 def config(server: ServerProcess) -> ConnectionConfig:
     return ConnectionConfig(host=HOST, control_port=CONTROL_PORT, message_port=MESSAGE_PORT, data_port=DATA_PORT,
-                            backoff=(0.2, 1.0), connect_timeout=5.0)
+                            preview_port=PREVIEW_PORT, backoff=(0.2, 1.0), connect_timeout=5.0)
 
 
 @pytest.fixture
@@ -209,7 +209,8 @@ def simulated_frame_digest(length: int, image_id: int) -> str:
 
 
 class Proxies:
-    """A cuttable proxy in front of each server port, and a client configuration that goes through them."""
+    """A cuttable proxy in front of the control, message and data ports, and a client configuration that goes
+    through them. The preview port has none: preview clients connect to it directly."""
 
     def __init__(self) -> None:
         self.control: Proxy = Proxy(PROXY_CONTROL_PORT, HOST, CONTROL_PORT)
@@ -218,7 +219,8 @@ class Proxies:
 
     def config(self) -> ConnectionConfig:
         return ConnectionConfig(host=HOST, control_port=PROXY_CONTROL_PORT, message_port=PROXY_MESSAGE_PORT,
-                                data_port=PROXY_DATA_PORT, backoff=(0.2, 1.0), connect_timeout=5.0)
+                                data_port=PROXY_DATA_PORT, preview_port=PREVIEW_PORT, backoff=(0.2, 1.0),
+                                connect_timeout=5.0)
 
     def all(self) -> list[Proxy]:
         return [self.control, self.message, self.data]

@@ -20,13 +20,21 @@ from collections.abc import Callable, Iterator
 
 import pytest
 
-from client_api import CommandError, ConnectionConfig, ControlClient, MessageEvent, NotConnectedError
+from client_api import CommandError, ConnectionConfig, ControlClient, MessageEvent, NotConnectedError, PreviewClient
 from client_api.protocol import Role
 from client_api.transport import close_quietly, new_client_id, open_connection
 from conftest import (DATA_PORT, HOST, PROXY_DATA_PORT, SHUTDOWN_TIMEOUT, STARTUP_TIMEOUT, TIMEOUT, Closeable,
                       Proxies, Receiver, ServerProcess, eventually, simulated_frame_digest, status, wait_for_camera)
 
 BUFFERS_IN_USE = "buffers in use"
+PREVIEW_RUNNING = "preview running"
+NOT_YET_DELIVERED = "not yet delivered"
+
+# In the loss test, the preview is started and stopped again after every this many capture attempts.
+PREVIEW_SWITCH_EVERY = 10
+
+# How long a switch keeps asking for the preview while raw frames are still on their way.
+PREVIEW_START_TIMEOUT = 15.0
 
 # A stuck write to a stalled data connection gives up after the server's send timeouts (10-15 s), and the
 # frames then take a few seconds more to arrive through the receiver.
@@ -99,13 +107,22 @@ def test_loss_test_every_accepted_capture_arrives_exactly_once(request: pytest.F
                                                                config: ConnectionConfig, to_close: list[Closeable],
                                                                start_receiver: Callable[..., Receiver],
                                                                server: ServerProcess, simulated: bool) -> None:
-    """improvements §6's main check: captures with every socket cut at random points, and nothing lost."""
+    """improvements §6's main check: captures with every socket cut at random points, and nothing lost.
+
+    Every so often the camera is switched to preview mode and back, while connections are still being cut, and
+    a preview client watches. The preview is refused while raw frames are still waiting, and captures are
+    refused while it runs; neither may lose a frame.
+    """
 
     total = int(request.config.getoption("--loss-captures"))
 
     # Everything goes through the proxies, so any connection can be cut.
     control = connect_control(proxies.config(), to_close)
     receiver = start_receiver(PROXY_DATA_PORT)
+
+    preview = PreviewClient(config)
+    to_close.append(preview)
+    preview.start()
 
     # Cut a random socket every so often, for as long as captures are being made.
     rng = random.Random(1234)
@@ -122,6 +139,7 @@ def test_loss_test_every_accepted_capture_arrives_exactly_once(request: pytest.F
     accepted: dict[int, int] = {}
     unanswered: set[int] = set()
     image_id = 0
+    previews_started = 0
     deadline = time.monotonic() + max(600.0, total * 1.0)
 
     try:
@@ -134,13 +152,20 @@ def test_loss_test_every_accepted_capture_arrives_exactly_once(request: pytest.F
             if not control.wait_connected(TIMEOUT):
                 pytest.fail("the control client didn't reconnect")
 
+            if image_id % PREVIEW_SWITCH_EVERY == 0:
+                previews_started += switch_preview(control)
+
             try:
                 accepted[capture(control, image_id)] = image_id
 
             except CommandError as error:
-                # Every buffer is held: wait for the receiver to catch up. No frame was made.
-                assert BUFFERS_IN_USE in str(error), str(error)
-                time.sleep(0.05)
+                if PREVIEW_RUNNING in str(error):
+                    # A PREVIEW_STOP whose reply was lost never ran: stop the preview again.
+                    stop_preview_quietly(control)
+                else:
+                    # Every buffer is held: wait for the receiver to catch up. No frame was made.
+                    assert BUFFERS_IN_USE in str(error), str(error)
+                    time.sleep(0.05)
 
             except (NotConnectedError, TimeoutError):
                 # The reply was lost with a connection: the capture may or may not have been made.
@@ -176,6 +201,52 @@ def test_loss_test_every_accepted_capture_arrives_exactly_once(request: pytest.F
 
     assert server.alive()
     assert sum(proxy.cuts for proxy in proxies.all()) > 0
+    assert previews_started > 0, "the preview was never started"
+
+
+def switch_preview(control: ControlClient) -> int:
+    """Start the preview and stop it again. Returns 1 if it started.
+
+    It is refused while raw frames wait for the receiver, so it is tried again until they have arrived, for up
+    to PREVIEW_START_TIMEOUT. Either reply may be lost with a cut connection; a stop whose reply was lost is
+    caught by the next capture being refused.
+    """
+
+    deadline = time.monotonic() + PREVIEW_START_TIMEOUT
+
+    while True:
+
+        try:
+            control.preview_start().result(TIMEOUT)
+            break
+
+        except CommandError as error:
+            assert NOT_YET_DELIVERED in str(error), str(error)
+
+            if time.monotonic() > deadline:
+                return 0
+
+            time.sleep(0.2)
+
+        except (NotConnectedError, TimeoutError):
+            stop_preview_quietly(control)
+            return 0
+
+    stop_preview_quietly(control)
+
+    return 1
+
+
+def stop_preview_quietly(control: ControlClient) -> None:
+    """Stop the preview, if the connection allows; if not, the next capture's refusal says to try again."""
+
+    if not control.wait_connected(TIMEOUT):
+        pytest.fail("the control client didn't reconnect")
+
+    try:
+        control.preview_stop().result(TIMEOUT)
+    except (NotConnectedError, TimeoutError):
+        pass
 
 
 def test_a_new_data_client_takes_over_from_a_stalled_one(control: ControlClient,

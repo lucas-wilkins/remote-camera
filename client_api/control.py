@@ -166,6 +166,20 @@ class ControlClient:
 
         return self._command(ControlType.CAPTURE, capture_payload(label), label)
 
+    def preview_start(self) -> CommandHandle:
+        """Switch the camera to preview mode (protocol.md §7.2).
+
+        The reply comes once the preview is running. It is an ERROR while raw frames are still
+        waiting to be delivered, or with no camera. Captures are refused until ``preview_stop()``.
+        """
+
+        return self._command(ControlType.PREVIEW_START, b"")
+
+    def preview_stop(self) -> CommandHandle:
+        """Switch the camera back to capture mode. The reply comes once it is open for captures."""
+
+        return self._command(ControlType.PREVIEW_STOP, b"")
+
     def _command(self, command: ControlType, payload: bytes, image_id: int | None = None) -> CommandHandle:
 
         if self._replaced_reason:

@@ -76,6 +76,13 @@ class ControlWindow(QWidget):
         gain_button = QPushButton("Set gain")
         gain_button.clicked.connect(self.set_gain)
 
+        preview_start_button = QPushButton("Start preview")
+        preview_start_button.setToolTip("Live view in the preview window. Captures are refused until it is stopped.")
+        preview_start_button.clicked.connect(self.start_preview)
+
+        preview_stop_button = QPushButton("Stop preview")
+        preview_stop_button.clicked.connect(self.stop_preview)
+
         commands = QGroupBox("Commands")
         commands_layout = QFormLayout(commands)
         commands_layout.addRow(status_button)
@@ -85,6 +92,8 @@ class ControlWindow(QWidget):
         commands_layout.addRow(exposure_button)
         commands_layout.addRow("Gain", self._gain)
         commands_layout.addRow(gain_button)
+        commands_layout.addRow(preview_start_button)
+        commands_layout.addRow(preview_stop_button)
 
         panel = QVBoxLayout()
         panel.addWidget(connection)
@@ -187,6 +196,12 @@ class ControlWindow(QWidget):
             return
 
         self._send(f"SET_GAIN {gain}", lambda client: client.set_gain(gain))
+
+    def start_preview(self) -> None:
+        self._send("PREVIEW_START", lambda client: client.preview_start())
+
+    def stop_preview(self) -> None:
+        self._send("PREVIEW_STOP", lambda client: client.preview_stop())
 
     def _send(self, what: str, command: Callable[[ControlClient], CommandHandle]) -> bool:
         """Send a command, logging that it went or why it didn't. Its reply arrives as a message."""

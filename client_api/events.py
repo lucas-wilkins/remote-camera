@@ -16,7 +16,7 @@ log = logging.getLogger("client_api")
 
 T = TypeVar("T")
 
-SocketName = Literal["control", "message", "data"]
+SocketName = Literal["control", "message", "data", "preview"]
 
 
 class ConnectionState(StrEnum):

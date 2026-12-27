@@ -30,6 +30,7 @@ class ConnectionConfig:
     control_port: int = 10001
     message_port: int = 10002
     data_port: int = 10003
+    preview_port: int = 10004
     reconnect: bool = True
     backoff: tuple[float, float] = (0.5, 10.0)   # first and maximum retry delay, in seconds
     connect_timeout: float = 5.0                 # for connecting and for the handshake

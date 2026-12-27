@@ -6,11 +6,12 @@ from collections.abc import Callable
 import pytest
 
 from client_api.errors import ProtocolError
-from client_api.protocol import (ACK_BYTES, CONTROL_HEADER, GOODBYE, HELLO, IMAGE_HEADER, MESSAGE_HEADER, FrameStatus,
-                                 Goodbye, GoodbyeReason, Hello, ImageHeader, MessageEvent, MessageHeader, MessageStatus, Role,
-                                 check_server_hello, encode_capture, encode_hello, encode_message,
-                                 encode_set_exposure, encode_set_gain, encode_status, parse_status_text,
-                                 truncate_utf8)
+from client_api.protocol import (ACK_BYTES, CONTROL_HEADER, GOODBYE, HELLO, IMAGE_HEADER, JPEG_FOURCC,
+                                 MAX_PREVIEW_BYTES, MESSAGE_HEADER, PREVIEW_HEADER, FrameStatus, Goodbye,
+                                 GoodbyeReason, Hello, ImageHeader, MessageEvent, MessageHeader, MessageStatus,
+                                 PreviewHeader, Role, check_server_hello, encode_capture, encode_hello,
+                                 encode_message, encode_preview_start, encode_preview_stop, encode_set_exposure,
+                                 encode_set_gain, encode_status, parse_status_text, truncate_utf8)
 
 CLIENT_ID = 0x0123456789ABCDEF
 IMAGE_ID = 0x1122334455667788
@@ -43,11 +44,26 @@ a4 a3 a2 a1 00 01 00 15 8d 3a 93 75 e4 12 18 00
 00 00 00 00 00 00 40 d8 0f 00 00 e0 0b 00 00 e0
 17 00 00 52 47 31 32 01 00 00 00 00 00 00 0b""")
 ACK = h("52 41 43 4b")
+HELLO_PREVIEW = h("52 43 41 4d 01 00 03 ef cd ab 89 67 45 23 01")
+PREVIEW_START = h("04 0b 00 00 00 00 00 00 00")
+PREVIEW_STOP = h("05 0c 00 00 00 00 00 00 00")
+PREVIEW_STARTED = h("""
+00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+00 00 00 00 00 00 00 00 00 00 00 00 02 06 0f 00
+00 00 50 72 65 76 69 65 77 20 73 74 61 72 74 65
+64""")
+PREVIEW = h("""
+52 50 56 57 a8 a7 a6 a5 a4 a3 a2 a1 15 8d 3a 93
+75 e4 12 18 a8 61 00 00 00 00 00 00 00 00 00 41
+80 02 00 00 e0 01 00 00 4a 50 45 47 00 28 00 00""")
 
 IMAGE_VALUES = ImageHeader(image_id=IMAGE_ID, frame_seq=FRAME_SEQ, status=FrameStatus.OK, attempt=1,
                            timestamp=1734700000123456789, bytesused=18580480, frame_duration=33333,
                            exposure=10000, analogue_gain=2.0, width=4056, height=3040, stride=6112,
                            pixel_format=0x32314752, format_modifier=0x0B00000000000001)
+
+PREVIEW_VALUES = PreviewHeader(preview_seq=FRAME_SEQ, timestamp=1734700000123456789, exposure=25000,
+                               analogue_gain=8.0, width=640, height=480, pixel_format=JPEG_FOURCC, length=10240)
 
 
 def test_struct_sizes() -> None:
@@ -57,6 +73,7 @@ def test_struct_sizes() -> None:
     assert IMAGE_HEADER.size == 79
     assert len(ACK_BYTES) == 4
     assert GOODBYE.size == 13
+    assert PREVIEW_HEADER.size == 48
 
 
 # Test vectors, both ways.
@@ -64,6 +81,7 @@ def test_struct_sizes() -> None:
 def test_hello_encode() -> None:
     assert encode_hello(Role.DATA, CLIENT_ID) == HELLO_DATA
     assert encode_hello(Role.CONTROL, CLIENT_ID) == HELLO_CONTROL
+    assert encode_hello(Role.PREVIEW, CLIENT_ID) == HELLO_PREVIEW
 
 
 def test_hello_decode() -> None:
@@ -76,6 +94,8 @@ def test_commands_encode() -> None:
     assert encode_capture(7, IMAGE_ID) == CAPTURE
     assert encode_set_exposure(8, 10000) == SET_EXPOSURE
     assert encode_set_gain(9, 2.0) == SET_GAIN
+    assert encode_preview_start(11) == PREVIEW_START
+    assert encode_preview_stop(12) == PREVIEW_STOP
 
 
 def test_commands_decode() -> None:
@@ -93,6 +113,13 @@ def test_message_encode() -> None:
                           frame_seq=FRAME_SEQ) == EVENT
 
 
+def test_preview_started_message() -> None:
+    assert encode_message("Preview started", MessageStatus.INFO, MessageEvent.PREVIEW_STARTED) == PREVIEW_STARTED
+
+    header = MessageHeader.unpack(PREVIEW_STARTED[:34])
+    assert (header.status, header.event, header.length) == (MessageStatus.INFO, MessageEvent.PREVIEW_STARTED, 15)
+
+
 def test_message_decode() -> None:
     header = MessageHeader.unpack(REPLY[:34])
     assert header == MessageHeader(CLIENT_ID, 7, IMAGE_ID, FRAME_SEQ, MessageStatus.OK, MessageEvent.NONE, 17)
@@ -108,6 +135,14 @@ def test_image_encode() -> None:
 
 def test_image_decode() -> None:
     assert ImageHeader.unpack(IMAGE) == IMAGE_VALUES
+
+
+def test_preview_encode() -> None:
+    assert PREVIEW_VALUES.pack() == PREVIEW
+
+
+def test_preview_decode() -> None:
+    assert PreviewHeader.unpack(PREVIEW) == PREVIEW_VALUES
 
 
 def test_ack() -> None:
@@ -139,8 +174,8 @@ def test_wrong_role_rejected() -> None:
         check_server_hello(HELLO_DATA, Role.CONTROL)
 
 
-@pytest.mark.parametrize("unpack, good", [(Hello.unpack, HELLO_DATA), (ImageHeader.unpack, IMAGE)],
-                         ids=["hello", "image"])
+@pytest.mark.parametrize("unpack, good", [(Hello.unpack, HELLO_DATA), (ImageHeader.unpack, IMAGE),
+                                          (PreviewHeader.unpack, PREVIEW)], ids=["hello", "image", "preview"])
 def test_bad_magic_rejected(unpack: Callable[[bytes], object], good: bytes) -> None:
     with pytest.raises(ProtocolError):
         unpack(b"XXXX" + good[4:])
@@ -174,6 +209,14 @@ def test_frame_size_limit() -> None:
 
     with pytest.raises(ProtocolError):
         ImageHeader.unpack(huge)
+
+
+def test_preview_size_limit() -> None:
+    assert PreviewHeader.unpack(dataclasses.replace(PREVIEW_VALUES, length=MAX_PREVIEW_BYTES).pack()).length == \
+        MAX_PREVIEW_BYTES
+
+    with pytest.raises(ProtocolError):
+        PreviewHeader.unpack(dataclasses.replace(PREVIEW_VALUES, length=MAX_PREVIEW_BYTES + 1).pack())
 
 
 # Wrong types are passed on purpose below, to check they are rejected at run time.

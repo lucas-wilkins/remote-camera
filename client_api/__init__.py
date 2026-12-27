@@ -9,12 +9,13 @@ from .events import (CLOSED, CONNECTED, DISCONNECTED, RECONNECTING, ConnectionEv
                      Message, SocketName, Subscription)
 from .frame import Frame, FrameFailed
 from .messages import MessageClient
+from .preview import PreviewClient, PreviewFrame
 from .protocol import FrameStatus, MessageEvent, MessageStatus, parse_status_text
 from .transport import ConnectionConfig
 
 __all__ = [
-    "RemoteCamera", "ControlClient", "DataClient", "MessageClient", "CommandHandle", "ConnectionConfig",
-    "Frame", "FrameFailed", "Message", "ConnectionEvent", "ConnectionState", "SocketName", "ListenerError", "Subscription",
+    "RemoteCamera", "ControlClient", "DataClient", "MessageClient", "PreviewClient", "CommandHandle",
+    "ConnectionConfig", "Frame", "FrameFailed", "PreviewFrame", "Message", "ConnectionEvent", "ConnectionState", "SocketName", "ListenerError", "Subscription",
     "FrameStatus", "MessageEvent", "MessageStatus", "parse_status_text",
     "CONNECTED", "DISCONNECTED", "RECONNECTING", "CLOSED",
     "RemoteCameraError", "NotConnectedError", "ReplacedError", "ProtocolError", "CommandError", "TimeoutError",
